@@ -15,7 +15,7 @@ docs here are macOS-only.
 Today both repos run the same session code, so a Mac producer and a Windows
 producer can share a room. Keep the relay protocol compatible through the rewrite.
 The shared code (`core/`, `plugin/`, `modules/`, `xtask/`, `vendor/`) was last
-checked identical to farwire-windows `84d7a7b`; only the installer, CI and docs differ.
+checked identical to farwire-windows `2832888`; only the installer, CI and docs differ.
 
 ## Mac rewrite: what's different on macOS
 
@@ -28,6 +28,7 @@ Starting points for the rewrite, from what the shared code does today:
   so a downloaded build is quarantined until the installer (or `xattr`) clears it.
 - **Not yet opened in a Mac DAW.** CI runs pluginval and clap-validator on the
   macOS build; nobody has loaded it in Live, Bitwig, Reaper or Studio One yet.
+  Until then, `cargo dev` (see "Dev server") runs it in virtual DAWs on a Mac.
 
 ## Layout
 
@@ -45,10 +46,12 @@ Starting points for the rewrite, from what the shared code does today:
 | `core/src/bin/demo.rs` | Two simulated producers over a local relay, writing WAV files. |
 | `plugin/` | The VST3/CLAP plugin (nih-plug + egui). |
 | `plugin/src/rt.rs` | Audio-thread code: no allocation, no locks. |
+| `plugin/src/host.rs` | What a host does with farwire: starts an instance's threads and runs its blocks. The plugin and the dev server's virtual DAWs share it. |
 | `plugin/src/engine.rs` | Network thread: relay connection, recording, live feed, rendering finished takes. |
 | `plugin/src/editor.rs` | The plugin window. |
 | `plugin/src/shared.rs` | State shared between threads, and the config saved with your project. |
 | `xtask/` | Bundler that turns the library into `.vst3` and `.clap` bundles. |
+| `devhost/` | The dev server (`cargo dev`): virtual DAWs running farwire, in a browser window. |
 | `core/src/bin/session.rs` | A command-line producer: hosts a session, saves takes as WAV, can send a test tone. |
 | `install-macos.sh` | Builds (if needed) and installs the plugin; `--system`, `--uninstall`. |
 | `Install farwire.command`, `Uninstall farwire.command` | Double-click wrappers for Finder. |
@@ -75,6 +78,46 @@ Output: `target/bundled/farwire.vst3` and `farwire.clap`. The relay is
 Or push to GitHub: the workflow builds and uploads `farwire-macos-universal.zip`.
 Pushing a tag like `v0.1.0` also attaches it to a GitHub release.
 
+## Dev server: virtual DAWs
+
+    cargo dev
+
+starts a relay and a dev server, and opens a window (an app window in Chrome when it is
+installed, otherwise a tab in your default browser) with two **virtual DAWs** already in one
+session. Each virtual DAW stands in for one producer's computer running farwire in a
+real DAW:
+
+- its own identity: every farwire instance in it signs as the same person, as on a real machine;
+- a virtual audio driver that renders blocks in real time at its own sample rate and
+  block size (pick them per DAW, e.g. 48 kHz / 256 next to 44.1 kHz / 128);
+- a transport (play, stop, rewind, go to, BPM);
+- a mixer: tracks with a source (silence, tone, noise, click, or a WAV file on the
+  timeline), a chain of farwire instances, fader, pan, mute, solo and meters, into a
+  master bus you can **Listen** to in the browser.
+
+farwire runs in them through `plugin/src/host.rs`, the same code the VST3/CLAP plugin
+runs in a real DAW: the same network thread, audio-thread code and feature poller, at
+the DAW's rate and block size. Click an instance to open its panel. It has what the
+plugin window has: mode, record, monitor, jitter buffer, relay and name, starting or
+joining a session (link or code), letting people in, picking the channel to play,
+effects, takes and the feature server.
+
+Add as many DAWs, tracks and instances as you like while it runs. **Everyone into one
+session** puts every instance in the first DAW's session. Typical loop: arm **Record**
+on Ana's Send instance and press **Play** in her DAW; Ben's Receive track plays it live.
+Stop, and once the take arrives, play Ben's transport over the same spot to hear it
+from his timeline.
+
+    cargo dev --daws 4                 four DAWs (the first sends, the rest receive)
+    cargo dev --rate 44100 --block 64  defaults for new DAWs
+    cargo dev --relay host:7447        use a running relay instead of a built-in one
+    cargo dev --relay-bind 0.0.0.0:7447  let real DAWs on other machines join too
+    cargo dev --no-open --port 7460    just serve http://127.0.0.1:7460/
+
+The server only answers this machine (`127.0.0.1`). It refuses requests addressed to
+any other host name, and changes without its `X-Farwire-Dev` header, so other web
+pages can't drive it.
+
 ## Tests
 
     cargo test --release --workspace
@@ -84,6 +127,7 @@ Pushing a tag like `v0.1.0` also attaches it to a GitHub release.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
 - `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file), write and read tokens, HTTPS with a self-signed certificate, untrusted certificates and mixed schemes refused.
 - `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread; banner messages following the server, kept during an outage, gone when no server is set; the plugin sending its token over HTTPS, and showing a refused token.
+- `devhost` (`api.rs`): two virtual DAWs at 48 and 44.1 kHz put in one session by the dev server; the receiver hears the take live, then plays it from its own timeline.
 - `plugin/tests/bridge.rs`: joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
 
 ## Remote features (preloaded effects)
