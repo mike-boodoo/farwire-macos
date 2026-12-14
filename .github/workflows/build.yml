@@ -1,0 +1,204 @@
+# Builds farwire.vst3 and farwire.clap for macOS (universal: Intel + Apple Silicon), plus
+# the relay, command-line producer and feature server, then loads the plug-in in pluginval.
+# Push a tag like v0.1.0 to also publish a GitHub release with the zip attached.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  plugin:
+    name: macos-universal
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --workspace
+
+      - name: Bundle plugin
+        run: cargo xtask bundle-universal farwire-plugin --release
+
+      - name: Sign (ad hoc)
+        run: codesign --force --deep --sign - target/bundled/farwire.vst3 target/bundled/farwire.clap
+
+      - name: Build relay, session and feature server (universal)
+        run: |
+          set -euo pipefail
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release -p farwire --bin relay --bin session --bin feature-server --target "$t"
+          done
+          for b in relay session feature-server; do
+            lipo -create -output "target/bundled/farwire-$b" \
+              "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
+          done
+          lipo -info target/bundled/farwire-relay target/bundled/farwire.clap
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          cp INSTALL.md install-macos.sh "Install farwire.command" "Uninstall farwire.command" target/bundled/
+          # ditto keeps the bundles' code signatures and the scripts' execute bits.
+          ditto -c -k --sequesterRsrc target/bundled farwire-macos-universal.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: farwire-macos-universal
+          path: farwire-macos-universal.zip
+
+      # After packaging, so a validator failure still leaves the zip to inspect.
+      - name: pluginval (strictness 10) on farwire.vst3
+        run: |
+          set -euo pipefail
+          curl -fsSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          ditto -x -k pluginval.zip "$RUNNER_TEMP/pluginval"
+          "$RUNNER_TEMP/pluginval/pluginval.app/Contents/MacOS/pluginval" \
+            --strictness-level 10 --validate-in-process --output-dir "$RUNNER_TEMP/pluginval-logs" \
+            --validate target/bundled/farwire.vst3
+
+      - name: clap-validator on farwire.clap
+        run: |
+          cargo install --git https://github.com/free-audio/clap-validator --locked --root "$RUNNER_TEMP/cv"
+          "$RUNNER_TEMP/cv/bin/clap-validator" validate target/bundled/farwire.clap --only-failed
+
+  # The reverb as a WebAssembly module (modules/reverb): code the plugin downloads
+  # and runs in place, no reinstall. Built here, checked against the built-in
+  # reverb, and signed and published by the announce job.
+  module:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            modules/reverb -> target
+
+      - name: Build the reverb module
+        run: cargo build --release --target wasm32-unknown-unknown --manifest-path modules/reverb/Cargo.toml
+
+      - name: Test it against the built-in reverb
+        run: cargo test --release -p farwire --test module
+        env:
+          FARWIRE_REVERB_WASM: ${{ github.workspace }}/modules/reverb/target/wasm32-unknown-unknown/release/farwire_module_reverb.wasm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: farwire-module-reverb
+          path: modules/reverb/target/wasm32-unknown-unknown/release/farwire_module_reverb.wasm
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: plugin
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: farwire-macos-universal
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: farwire-macos-universal.zip
+
+  # Tells every open farwire plugin about the new build: posts it to the banner that
+  # scrolls across the plugin window, through the feature server. With a signing
+  # key, it also signs and publishes the reverb module, so every plugin playing
+  # `feature=module` swaps to the new code within a second, without a reinstall.
+  # Runs after the build passes, on pushes to main and on release tags.
+  # Needs, in Settings > Secrets and variables > Actions:
+  #   variable FARWIRE_FEATURE_SERVER  the server's address, e.g. https://features.example.com:7450
+  #   secret   FARWIRE_FEATURE_TOKEN   its write token
+  # Optional variables:
+  #   FARWIRE_DEPLOY_FEATURE  also swap the effect, e.g. "feature=reverb mix=0.3"
+  #   FARWIRE_FEATURE_CA      the server's certificate (PEM text), if it is self-signed
+  # Optional secret:
+  #   FARWIRE_MODULE_SIGNING_KEY  the module signing key (from `feature-server keygen`); its
+  #                               public key must be the one in plugin/src/module_key.rs
+  # Without FARWIRE_FEATURE_SERVER the job is skipped.
+  announce:
+    if: >-
+      vars.FARWIRE_FEATURE_SERVER != '' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [plugin, module]
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: farwire-macos-universal
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: farwire-module-reverb
+
+      - name: Announce the build in farwire
+        env:
+          FARWIRE_FEATURE_SERVER: ${{ vars.FARWIRE_FEATURE_SERVER }}
+          FARWIRE_FEATURE_TOKEN: ${{ secrets.FARWIRE_FEATURE_TOKEN }}
+          FARWIRE_MODULE_SIGNING_KEY: ${{ secrets.FARWIRE_MODULE_SIGNING_KEY }}
+          DEPLOY_FEATURE: ${{ vars.FARWIRE_DEPLOY_FEATURE }}
+          FEATURE_CA: ${{ vars.FARWIRE_FEATURE_CA }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          SHA: ${{ github.sha }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FARWIRE_FEATURE_TOKEN" ]; then
+            echo "::error::FARWIRE_FEATURE_SERVER is set but the FARWIRE_FEATURE_TOKEN secret is missing"
+            exit 1
+          fi
+          ditto -x -k farwire-macos-universal.zip farwire
+          fs=farwire/farwire-feature-server
+          chmod +x "$fs"
+          if [ -n "$FEATURE_CA" ]; then
+            printf '%s\n' "$FEATURE_CA" > feature-ca.pem
+            export FARWIRE_FEATURE_CA="$PWD/feature-ca.pem"
+          fi
+          if [ "$REF_TYPE" = tag ]; then
+            what="farwire for macOS $REF_NAME released"
+          else
+            what="farwire for macOS build $RUN_NUMBER deployed (${SHA:0:7})"
+          fi
+          subject="$(printf '%s' "$COMMIT_MESSAGE" | head -n 1 | cut -c1-120)"
+          if [ -n "$FARWIRE_MODULE_SIGNING_KEY" ]; then
+            # The run number only grows, so every deploy is a newer module version.
+            if out="$("$fs" publish "$FARWIRE_FEATURE_SERVER" farwire_module_reverb.wasm --name reverb --version "$RUN_NUMBER" 2>&1)"; then
+              echo "$out"
+              what="$what; reverb module v$RUN_NUMBER published"
+            elif printf '%s' "$out" | grep -q ' 409 '; then
+              echo "::warning::$out (a re-run of an already published build?)"
+            else
+              echo "::error::$out"
+              exit 1
+            fi
+          else
+            echo "No FARWIRE_MODULE_SIGNING_KEY secret: the reverb module is not published"
+          fi
+          if [ -n "$DEPLOY_FEATURE" ]; then
+            # Word splitting is intended: "feature=reverb mix=0.3" is two settings.
+            # shellcheck disable=SC2086
+            "$fs" push "$FARWIRE_FEATURE_SERVER" $DEPLOY_FEATURE
+          fi
+          if [ -n "$subject" ]; then
+            "$fs" say "$FARWIRE_FEATURE_SERVER" "$what" "$subject"
+          else
+            "$fs" say "$FARWIRE_FEATURE_SERVER" "$what"
+          fi

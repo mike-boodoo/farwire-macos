@@ -1,0 +1,316 @@
+# farwire for macOS
+
+Shared DAW channels at a distance. One producer records on a channel they own,
+and the others see it appear and hear it live in their own DAW. They can put
+effects on it without touching the original. Every take and effect is signed
+by the person who made it.
+
+This is the macOS repository. It starts from
+[farwire-windows](https://github.com/mike-boodoo/farwire-windows) at commit `522a325`
+(0.1.1 plus remote features and modules) and is where the Mac version gets rewritten.
+It builds a universal (Intel + Apple Silicon) VST3 and CLAP plugin, plus the relay
+server it connects through. The code is still cross-platform; the installer, CI and
+docs here are macOS-only.
+
+Today both repos run the same session code, so a Mac producer and a Windows
+producer can share a room. Keep the relay protocol compatible through the rewrite.
+
+## Mac rewrite: what's different on macOS
+
+Starting points for the rewrite, from what the shared code does today:
+
+- **Window drawing.** The editor uses egui over OpenGL, which Apple deprecated. It
+  still runs, but a Metal path (e.g. egui over wgpu) is the long-term fix.
+- **Audio Unit.** Logic Pro and GarageBand only load AU. There is no AU build yet.
+- **Signing.** Builds are signed ad hoc, not with a Developer ID, and not notarized,
+  so a downloaded build is quarantined until the installer (or `xattr`) clears it.
+- **Not yet opened in a Mac DAW.** CI runs pluginval and clap-validator on the
+  macOS build; nobody has loaded it in Live, Bitwig, Reaper or Studio One yet.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `core/` | Session CRDT, audio codec and effects, peer replica, TCP relay and client. No plugin dependencies. |
+| `core/src/room.rs` | Rooms: ids, invite links, short codes, encryption. |
+| `core/src/bin/relay.rs` | The relay server, including the short-code directory. |
+| `core/src/feature.rs`, `core/src/bin/feature-server.rs` | The feature server, which picks the plugin's preloaded effect, and its client. |
+| `core/src/reverb.rs` | The preloaded reverb. |
+| `core/src/module.rs` | Signed WebAssembly modules: the bundle format, signature checks, and the sandboxed, metered host. |
+| `modules/reverb/` | The reverb as a WebAssembly module (it compiles `core/src/reverb.rs` to wasm). |
+| `plugin/src/module_key.rs` | The public key the plugin trusts to sign modules. |
+| `plugin/src/feature.rs` | The plugin's side: polls the feature server, fades the chosen effect in and out on the audio thread. |
+| `core/src/bin/demo.rs` | Two simulated producers over a local relay, writing WAV files. |
+| `plugin/` | The VST3/CLAP plugin (nih-plug + egui). |
+| `plugin/src/rt.rs` | Audio-thread code: no allocation, no locks. |
+| `plugin/src/engine.rs` | Network thread: relay connection, recording, live feed, rendering finished takes. |
+| `plugin/src/editor.rs` | The plugin window. |
+| `plugin/src/shared.rs` | State shared between threads, and the config saved with your project. |
+| `xtask/` | Bundler that turns the library into `.vst3` and `.clap` bundles. |
+| `core/src/bin/session.rs` | A command-line producer: hosts a session, saves takes as WAV, can send a test tone. |
+| `install-macos.sh` | Builds (if needed) and installs the plugin; `--system`, `--uninstall`. |
+| `Install farwire.command`, `Uninstall farwire.command` | Double-click wrappers for Finder. |
+| `vendor/nih_plug_egui/` | nih-plug's egui editor crate (ISC licence) with the sRGB framebuffer made optional. |
+| `vendor/nih_plug/` | nih-plug itself (ISC licence) with two fixes to CLAP state loading; see its `FARWIRE_PATCHES.md`. |
+| `.github/workflows/build.yml` | CI: tests, builds a universal macOS package, runs pluginval and clap-validator; builds, signs and publishes the reverb module. |
+| `.github/workflows/feature.yml` | "Switch the effect": turns the reverb off or on in every connected plugin, run by hand. |
+
+## Building
+
+Double-click **Install farwire.command** (or run `./install-macos.sh`). It installs
+Apple's Command Line Tools and Rust if they're missing, builds, and installs. See
+[INSTALL.md](INSTALL.md).
+
+By hand, install Rust (https://rustup.rs), then from the repo root:
+
+    rustup target add x86_64-apple-darwin aarch64-apple-darwin
+    cargo xtask bundle-universal farwire-plugin --release
+    codesign --force --deep --sign - target/bundled/farwire.vst3 target/bundled/farwire.clap
+
+Output: `target/bundled/farwire.vst3` and `farwire.clap`. The relay is
+`cargo build --release -p farwire --bin relay`.
+
+Or push to GitHub: the workflow builds and uploads `farwire-macos-universal.zip`.
+Pushing a tag like `v0.1.0` also attaches it to a GitHub release.
+
+## Tests
+
+    cargo test --release --workspace
+
+- `core/tests/e2e.rs`: ownership rules, forged and tampered ops, live then lossless takes, convergence under shuffled delivery.
+- `core/tests/rooms.rs`: links and codes, joining by link, knocking and admission through a real relay, waiting changes, forged and stolen invite proofs, wrong genesis, nothing readable on the wire or in the relay's files, removal identical across 60 shuffled delivery orders.
+- `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
+- `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file), write and read tokens, HTTPS with a self-signed certificate, untrusted certificates and mixed schemes refused.
+- `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread; banner messages following the server, kept during an outage, gone when no server is set; the plugin sending its token over HTTPS, and showing a refused token.
+- `plugin/tests/bridge.rs`: joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
+
+## Remote features (preloaded effects)
+
+The plugin ships with effects already loaded, and a **feature server** decides
+which one runs on the plugin's output. Because the server only names a
+preloaded effect and its settings, it can swap one in or out of every running
+plugin at any moment, from wherever it runs (a dev box, a cloud environment),
+without rebuilding or reloading the plugin. Today the catalog is `reverb` and
+`none`.
+
+Run the server where you develop (it starts out serving the reverb):
+
+    cargo run --release -p farwire --bin feature-server -- 0.0.0.0:7450 --file feature.txt
+
+It prints a **write token**; changes need it (set your own with `--token` or
+`FARWIRE_FEATURE_TOKEN`). Put the server's address in the plugin's **Feature
+server** box (`host:7450`), or set `FARWIRE_FEATURE_SERVER`. Within a second the
+plugin shows `Feature: reverb (...) v0 from host:7450` and you hear the reverb.
+Then swap:
+
+    export FARWIRE_FEATURE_TOKEN=<the write token>
+    feature-server push host:7450 feature=none
+    feature-server push host:7450 feature=reverb mix=0.5 room=0.9
+    curl -X POST -H "Authorization: Bearer $FARWIRE_FEATURE_TOKEN" --data-binary 'feature = none' http://host:7450/feature
+
+or, from GitHub, open **Actions > Switch the effect > Run workflow** and pick
+`none` to turn the reverb off in every connected plugin (or `reverb` to turn it
+back on). It uses the same `FARWIRE_FEATURE_SERVER` variable and
+`FARWIRE_FEATURE_TOKEN` secret as the deploy announcement below.
+
+Or edit `feature.txt` (lines like `feature = reverb`, `mix = 0.4`). Settings you
+leave out keep their values; unknown features are refused.
+
+- The plugin asks once a second (`GET /feature`). Swaps fade over 50 ms.
+- The effect's memory is allocated when the plugin starts, so a swap never allocates on the audio thread.
+- If the server stops answering, the last feature keeps running; clearing the box turns it off.
+- It only changes what this track plays. Send mode still records and shares the dry input.
+
+### HTTPS and tokens
+
+- **Write token.** Changing the feature or the messages always needs the write
+  token (`Authorization: Bearer <token>`). Without `--token` the server makes a
+  random one and prints it. Plugins never need it.
+- **Read token (optional).** With `--read-token T`, reading needs `T` (or the
+  write token) as well. Put it in the plugin's **Feature token** box or
+  `FARWIRE_FEATURE_TOKEN`. Without it, anyone who can reach the server can read.
+- **HTTPS with a real certificate.** `--cert fullchain.pem --key privkey.pem`
+  (e.g. from Let's Encrypt). Plugins use `https://host:7450`, and the usual
+  public certificate authorities are trusted. A reverse proxy or tunnel that
+  terminates TLS works too: point plugins at its `https://` address (port 443 by default).
+- **HTTPS for a dev box.** `--self-signed cert.pem [--name devbox.lan]` makes a
+  certificate for `localhost`, `127.0.0.1` and each `--name`, and writes it to
+  `cert.pem`. Copy that file to each machine that talks to the server and set
+  `FARWIRE_FEATURE_CA=/path/to/cert.pem` (for the plugin and for `push`/`say`, or
+  `--ca` on `push`/`say`, or `curl --cacert`).
+- Over plain HTTP tokens travel in the clear, and the server warns when it listens
+  on a non-local address without TLS. Use HTTPS, or a tunnel such as
+  `ssh -L 7450:localhost:7450 devbox` and `127.0.0.1:7450`.
+- The plugin shows `(secure)` after the address when it's talking HTTPS, and
+  "refused the token" when the server wants a token it doesn't have.
+
+### Banner messages
+
+The same server can scroll messages across the top of the plugin window, like
+a news ticker: deploy notices, a message of the day, session times. The
+plugin picks up changes within a second, while it's open.
+
+    feature-server say host:7450 "Build 143 deployed" "Session at 8pm"
+    feature-server say host:7450                      # clears the banner
+    curl -X POST -H "Authorization: Bearer $FARWIRE_FEATURE_TOKEN" --data-binary $'first\nsecond' http://host:7450/messages
+
+or start the server with `--messages messages.txt` and edit that file (one
+message per line). Up to 20 messages of up to 200 characters each.
+
+CI announces every build this way: the `announce` job in
+`.github/workflows/build.yml` runs after the build passes on `main` (and on
+release tags) and posts "farwire for macOS build N deployed (sha)" plus the commit's
+subject to the banner. To turn it on, add in the repository's Settings → Secrets and
+variables → Actions:
+
+- variable `FARWIRE_FEATURE_SERVER`: the server's address, reachable from GitHub's runners (e.g. `https://features.example.com:7450`)
+- secret `FARWIRE_FEATURE_TOKEN`: its write token
+- optional variable `FARWIRE_DEPLOY_FEATURE`: also swap the effect on each deploy, e.g. `feature=reverb mix=0.3`
+- optional variable `FARWIRE_FEATURE_CA`: the server's certificate (PEM text), if it is self-signed
+- optional secret `FARWIRE_MODULE_SIGNING_KEY`: also sign and publish the reverb module (next section)
+
+If this repo and farwire-windows announce to the same feature server, give only one
+of them `FARWIRE_MODULE_SIGNING_KEY`. Module versions are each repo's run number, and
+plugins never go back to a lower version, so two repos publishing would fight.
+
+Without `FARWIRE_FEATURE_SERVER` the job is skipped.
+
+### Modules: code that changes in place
+
+The preloaded reverb is compiled into the plugin, so changing its *code* would
+mean a new download. A **module** isn't: it is WebAssembly the plugin downloads
+from the feature server and runs on the audio thread, so a push to `main` changes
+the DSP in every running plugin, mid-session, without a reinstall.
+
+    feature-server keygen --out farwire-module.key          # once: a signing key pair
+    feature-server publish host:7450 reverb.wasm --name reverb --version 2 --key-file farwire-module.key
+    feature-server push host:7450 feature=module
+
+Within a second each plugin playing `feature = module` downloads v2, checks it,
+and crossfades from v1 to v2 over 50 ms. Its status line says
+`module reverb v2 (signed)`. `feature = none` (or the *Switch the effect*
+workflow) turns it off again.
+
+**Why it is safe to run code from a server:**
+
+- **Signed.** CI signs each module with an ed25519 key, and plugins only run modules signed by the public key built into them (`plugin/src/module_key.rs`, or `FARWIRE_MODULE_PUBLIC_KEY` at build time). Whoever controls the feature server still can't make plugins run their code. The signature covers the name, version and code, so an old module can't be replayed as new, and plugins never go back to a lower version.
+- **Sandboxed.** A module imports nothing: no files, network, clock or system calls. All it can do is compute on the audio buffers it is handed. Its memory is capped at 64 MiB.
+- **Metered.** Modules run in the [wasmi](https://github.com/wasmi-labs/wasmi) interpreter with fuel metering. A module that loops forever or takes too long is stopped after a fixed budget per sample. So is one that traps: the track plays dry, and the status line says `module ... stopped`. An interpreter needs no JIT, so it also runs under macOS's hardened runtime.
+- **Real-time safe.** Downloading, checking, compiling, instantiating and a first test run happen on the poller thread. The audio thread receives a ready module through a lock-free ring, crossfades, and hands the old module back to be freed. A test proves that none of this allocates on the audio thread.
+
+The interpreter costs CPU: the reverb takes about 2.5% of one core at 48 kHz,
+against 0.2% built in. That is fine for one effect per track. A JIT would match
+native speed but can be blocked in hardened DAWs.
+
+**Writing one.** `modules/reverb` is the example. A module exports `memory`,
+`fx_abi_version` (returns 1), `fx_init(sample_rate, max_block)`, `fx_buffer(channel)`,
+`fx_set_param(id, value)` (0 mix, 1 room, 2 damp, 3 width) and `fx_process(frames)`,
+which processes both buffers in place. See `core/src/module.rs` for the details.
+
+    rustup target add wasm32-unknown-unknown
+    cargo build --release --target wasm32-unknown-unknown --manifest-path modules/reverb/Cargo.toml
+
+**In CI.** The `module` job builds `modules/reverb` and checks that it sounds
+like the built-in reverb. The `announce` job then signs it with the
+`FARWIRE_MODULE_SIGNING_KEY` secret and publishes it as version = the run number.
+Set the variable `FARWIRE_DEPLOY_FEATURE` to `feature=module` to also switch
+plugins to it on each deploy. The server keeps the published module in memory;
+give it `--module-file modules.fwm` to keep it across restarts, and
+`--module-key <public key>` to refuse unsigned uploads before they reach plugins.
+
+## Sessions
+
+Sessions work like meeting rooms:
+
+- **Room id**: the hash of the host's signed "create room" message. It's 32
+  bytes, needs no registry, and can't be faked.
+- **Invite link**: `farwire://relay:7447/<room id>#<secret>`. The secret, after
+  `#`, never reaches a server. From it come the room key, which encrypts all
+  session traffic, and the invite key, which lets a link holder admit
+  themselves.
+- **Short code**: `482-913-0571`, an alias the relay keeps for 30 days. It
+  carries no secret, so joining by code means knocking. The host presses
+  "Let in", which records the admission and seals the room key to the
+  newcomer's identity.
+- **Rules every replica enforces**: only members' changes count. A
+  non-member's changes wait until they're admitted. When the host removes
+  someone, their changes made after that stop counting, on every replica, in
+  any delivery order.
+
+## Testing it the way a DAW loads it
+
+CI loads the built universal plugin on a macOS runner:
+
+1. **pluginval**, strictness 10, on `farwire.vst3`: loading, the editor, processing,
+   state save and restore, automation, parameter thread safety, bus layouts and fuzzing.
+2. **clap-validator** on `farwire.clap`.
+
+The Linux host tests (Ardour's scanner, two instances in Carla through a relay,
+window screenshots) stay in the Windows repo, which runs them on Linux. Not covered
+here: a real Mac DAW session, Audio Unit hosts.
+
+### Headless setup
+
+When a project has no session saved, the plugin reads `FARWIRE_RELAY`,
+`FARWIRE_NAME`, `FARWIRE_JOIN` (an invite link or code) and `FARWIRE_RECEIVE`
+(the name of a channel to play in Receive mode). This is for render servers
+and automated tests. A session saved in the project always wins.
+
+## How it runs inside the DAW
+
+    DAW audio thread ──rt.rs──▶ ring ──▶ network thread (engine.rs) ──TCP──▶ relay ──▶ other producers
+          ▲                                     │
+          └──── live ring / finished-take timeline ◀┘
+
+- **Send mode:** while Record is armed and the DAW is playing, the track is
+  summed to mono and handed to the network thread. That thread streams it live,
+  then sends the lossless take with a signed hash when you stop. The track's
+  own audio passes through untouched.
+- **Receive mode:** while the chosen channel's owner is recording, you hear
+  them live through a jitter buffer. Finished takes are rendered with the
+  shared effects, converted to your sample rate, and played at the song
+  position they were recorded at when your transport runs.
+- **Saved with the project:** relay, room, names, mode and channel choices.
+  Your signing key is stored once per machine, not in the project.
+
+## Limits
+
+- No Audio Unit (Logic, GarageBand) or AAX (Pro Tools) build.
+- Mono: recording sums to mono, and Receive plays mono on all outputs.
+- Live audio is 8-bit mu-law over TCP. It is a placeholder for Opus over UDP;
+  finished takes are always lossless.
+- No transport sync between DAWs. Takes land at the song position they were
+  recorded at, so both projects need the same tempo and start.
+- Three built-in effects (low-pass, high-pass, gain). Third-party plugins on
+  the shared chain would need the owner to stream processed audio back.
+- Removing someone doesn't change the room key yet, so a removed person who
+  keeps listening on the relay can still decrypt later traffic. Their changes
+  are refused, but rotating the key is still to do.
+- Short-code lookups are only slowed down (250 ms each), not rate-limited per address.
+- Changing an effect re-renders that channel's finished takes on the network
+  thread. That is fine for takes minutes long, but not for hour-long ones.
+
+## Known issues from host testing
+
+- The window needs OpenGL. farwire checks first: without an sRGB framebuffer it
+  opens without one (colours a little lighter), and with no usable OpenGL it
+  opens no custom window, so the DAW shows its generic parameter panel. Before
+  this check, such displays crashed the host.
+- When a window closes, the window library can log a harmless drawing error.
+- Live playback can drift slightly against the receiver's sound card clock;
+  the jitter buffer catches up by skipping samples. Drift correction is still to do.
+
+## Licensing
+
+nih-plug's VST3 binding (`vst3-sys`) is GPLv3, so a distributed VST3 build
+must be GPLv3. The CLAP build does not carry that requirement. To keep farwire
+under another license, ship CLAP only by disabling nih-plug's `vst3` feature
+and removing `nih_export_vst3!`.
+
+## Known validator results
+
+`clap-validator` 0.4.1: 29 passed, 4 failed, 1 warning. The failures are in
+state save/reload, and nih-plug's own `gain` example fails the same four
+checks. They come from the framework, not farwire. Everything that runs
+farwire's own code passes: processing at varying block sizes and sample rates,
+parameter and transport fuzzing, reset/reactivate, and layouts.

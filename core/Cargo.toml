@@ -1,0 +1,25 @@
+[package]
+name = "farwire"
+version = "0.1.1"
+edition = "2021"
+description = "Shared, owner-attributed DAW channels replicated between remote peers (ReWire-at-a-distance core)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+blake3 = "1"
+hound = "3"
+chacha20poly1305 = "0.10"
+crypto_box = { version = "0.9", features = ["std"] }
+data-encoding = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+webpki-roots = "1"
+rustls-pki-types = { version = "1", features = ["std"] }
+wasmi = "2"
+
+[dev-dependencies]
+rand = "0.8"
+wat = "1"

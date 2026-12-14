@@ -1,0 +1,48 @@
+# Changelog
+
+## Unreleased
+
+- **macOS repository.** farwire-macos starts from farwire-windows at `522a325` as the base for the Mac rewrite. New: a double-click installer (`Install farwire.command`, `install-macos.sh`) that installs the Command Line Tools and Rust if missing, builds a universal plug-in, signs it ad hoc, clears quarantine and installs to `~/Library/Audio/Plug-Ins` (or `/Library/Audio/Plug-Ins` with `--system`); it installs a downloaded build without building. CI builds only the macOS package and runs pluginval and clap-validator on it. The Windows installer and the Linux host tests stay in farwire-windows.
+- **Modules: code that changes in place.** `feature = module` plays a signed WebAssembly module from the feature server instead of a preloaded effect. A push to `main` builds the reverb as a module (`modules/reverb`), signs it, and publishes it. Every running plugin then crossfades to the new code within a second, without a reinstall. Modules are signed with ed25519 and checked against a key built into the plugin. They are sandboxed (no imports, 64 MiB of memory) and metered (a module that loops or traps is stopped, and the track plays dry). Loading never allocates on the audio thread. New: `feature-server keygen` and `publish`, the `/module` endpoints, `--module-file` and `--module-key`.
+- A **Switch the effect** workflow (Actions tab, run by hand) turns the reverb off or on in every connected plugin, and can post a banner message.
+- Remote features: a feature server picks which *preloaded* effect runs on the plugin's
+  output, and can swap it in or out at any moment. The first preloaded effect is a
+  stereo reverb. Point the new "Feature server" box (or `FARWIRE_FEATURE_SERVER`) at
+  `farwire-feature-server`, then swap with `farwire-feature-server push`, curl, or by
+  editing a watched file. Swaps fade over 50 ms and never allocate on the audio thread;
+  if the server goes away, the last feature keeps running.
+- Banner messages: the feature server can scroll messages across the top of the plugin
+  window, like a news ticker, and change them while the plugin is open
+  (`farwire-feature-server say`, `POST /messages`, or `--messages FILE`). A CI/CD step can
+  announce deploys there.
+- The feature server speaks HTTPS (`--cert`/`--key`, or `--self-signed` for a dev box)
+  and requires a write token for every change; it can also require a read token. The
+  plugin has a "Feature token" box and accepts `https://` addresses; `push` and `say`
+  take `--token` and `--ca`, or `FARWIRE_FEATURE_TOKEN` and `FARWIRE_FEATURE_CA`.
+- CI announces each build on `main` (and each release tag) in the plugin's banner, once
+  the `FARWIRE_FEATURE_SERVER` variable and `FARWIRE_FEATURE_TOKEN` secret are set.
+- CLAP: loading a saved state now tells the host to re-read the parameter values,
+  so automation lanes and the host's parameter view no longer go stale after a project
+  or preset loads.
+- CLAP: corrupt or random saved state is refused instead of crashing the host. Before,
+  a bogus length in the state made the plugin try to allocate it and abort.
+- Both fixes are in farwire's copy of nih-plug (`vendor/nih_plug`); clap-validator now
+  passes every state check.
+
+## 0.1.1
+
+- Typing in the plugin window on Windows: the window now takes keyboard focus when you
+  click a text box. Before, many Windows DAWs kept the keystrokes, so you couldn't type
+  a relay, name, session name or invite.
+- "Paste invite and join" button: copy an invite link or code, click once, and you're in,
+  with no typing needed. "Paste" button next to Relay.
+- The Join box finds a farwire link inside pasted message text ("join me: farwire://...").
+- The host's Copy button for the short code now copies a joinable link
+  (`farwire://relay:7447/c/482-913-0571`); before, its text was rejected by the Join box.
+- Your name starts as your computer's user name.
+- The Relay box shows the relay a joined link set.
+
+## 0.1.0
+
+- First release: shared, owner-attributed channels; meeting-style sessions with invite
+  links, short codes and a waiting room; end-to-end encryption; VST3 and CLAP.
