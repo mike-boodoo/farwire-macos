@@ -14,6 +14,8 @@ docs here are macOS-only.
 
 Today both repos run the same session code, so a Mac producer and a Windows
 producer can share a room. Keep the relay protocol compatible through the rewrite.
+The shared code (`core/`, `plugin/`, `modules/`, `xtask/`, `vendor/`) was last
+checked identical to farwire-windows `84d7a7b`; only the installer, CI and docs differ.
 
 ## Mac rewrite: what's different on macOS
 

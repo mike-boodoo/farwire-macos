@@ -1,5 +1,7 @@
 # Installing farwire on macOS
 
+For Windows and Linux, see [farwire-windows](https://github.com/mike-boodoo/farwire-windows).
+
 ## One double-click
 
 1. Unzip the download (or clone this repo) somewhere with space, such as your Documents folder.
