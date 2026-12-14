@@ -42,7 +42,7 @@ jobs:
             lipo -create -output "target/bundled/farwire-$b" \
               "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
           done
-          lipo -info target/bundled/farwire-relay target/bundled/farwire.clap
+          lipo -info target/bundled/farwire-relay target/bundled/farwire.clap/Contents/MacOS/farwire
 
       - name: Package
         run: |
