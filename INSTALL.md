@@ -29,6 +29,14 @@ From Terminal:
     ./install-macos.sh --system     # install to /Library/Audio/Plug-Ins for every user (asks for your password)
     ./install-macos.sh --uninstall
 
+## Updating
+
+The plugin window shows farwire's version next to its name. When a newer release is out,
+the window says so: click **Update to v…**, then restart your DAW (or remove farwire and add
+it again) to run the new version. A copy installed for every user (`--system`) is updated
+by running the installer from the new release instead. Releases are at
+https://github.com/mike-boodoo/farwire-macos/releases.
+
 ## By hand
 
 Copy the plugins into your user plug-in folders:
