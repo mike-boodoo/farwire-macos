@@ -111,7 +111,7 @@ impl NetworkDoor {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { addr: RelayAddr { tls: false, host: ip.to_string(), port }.to_string(), stop, port, open })
+        Ok(Self { addr: RelayAddr { tls: false, ws: false, host: ip.to_string(), port }.to_string(), stop, port, open })
     }
 
     fn close(self) {
@@ -384,7 +384,19 @@ impl DevEnv {
             }
             Share::Internet => {
                 let relay = crate::settings::public_relay().ok_or("Set the public relay's address first.")?;
-                farwire::net::Client::ping(&relay).map_err(|e| format!("Can't reach the public relay {relay}: {e}"))?;
+                // A relay on a free web host sleeps when nobody uses it, and takes up to a
+                // minute to wake.
+                let started = Instant::now();
+                loop {
+                    match farwire::net::Client::ping(&relay) {
+                        Ok(_) => break,
+                        Err(e) if started.elapsed() > Duration::from_secs(90) => return Err(format!("Can't reach the public relay {relay}: {e}")),
+                        Err(_) => {
+                            *self.share_status.lock() = format!("Waking the public relay {relay}…");
+                            std::thread::sleep(Duration::from_secs(3));
+                        }
+                    }
+                }
                 relay
             }
         };
