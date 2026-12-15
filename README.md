@@ -5,6 +5,10 @@ and the others see it appear and hear it live in their own DAW. They can put
 effects on it without touching the original. Every take and effect is signed
 by the person who made it.
 
+Channels can carry MIDI too. Play a keyboard into farwire in your DAW, and an
+instrument in someone else's DAW plays it, live while you play and from the take
+afterwards (see [Remote MIDI](#remote-midi-play-someone-elses-instrument)).
+
 This is the macOS repository. It starts from
 [farwire-windows](https://github.com/mike-boodoo/farwire-windows) at commit `522a325`
 (0.1.1 plus remote features and modules) and is where the Mac version gets rewritten.
@@ -15,7 +19,7 @@ docs here are macOS-only.
 Today both repos run the same session code, so a Mac producer and a Windows
 producer can share a room. Keep the relay protocol compatible through the rewrite.
 The shared code (`core/`, `plugin/`, `modules/`, `xtask/`, `vendor/`) was last
-checked identical to farwire-windows `2832888`; only the installer, CI and docs differ.
+checked identical to farwire-windows `fbda4df`; only the installer, CI and docs differ.
 
 ## Mac rewrite: what's different on macOS
 
@@ -51,7 +55,7 @@ Starting points for the rewrite, from what the shared code does today:
 | `plugin/src/editor.rs` | The plugin window. |
 | `plugin/src/shared.rs` | State shared between threads, and the config saved with your project. |
 | `xtask/` | Bundler that turns the library into `.vst3` and `.clap` bundles. |
-| `devhost/` | The dev server (`cargo dev`): virtual DAWs running farwire, in a browser window. |
+| `devhost/` | `cargo dev`: the dev server on its own. The server itself is `plugin/src/devserver/`, which the plugin also runs inside the DAW (`plugin/src/devenv.rs`). |
 | `core/src/bin/session.rs` | A command-line producer: hosts a session, saves takes as WAV, can send a test tone. |
 | `install-macos.sh` | Builds (if needed) and installs the plugin; `--system`, `--uninstall`. |
 | `Install farwire.command`, `Uninstall farwire.command` | Double-click wrappers for Finder. |
@@ -77,6 +81,83 @@ Output: `target/bundled/farwire.vst3` and `farwire.clap`. The relay is
 
 Or push to GitHub: the workflow builds and uploads `farwire-macos-universal.zip`.
 Pushing a tag like `v0.1.0` also attaches it to a GitHub release.
+
+## Remote MIDI: play someone else's instrument
+
+farwire has two MIDI modes next to the audio ones:
+
+- **Send MIDI**: put farwire on a MIDI or instrument track that your keyboard plays.
+  Arm **Record**, and what you play goes into your own shared MIDI channel. Everyone in
+  the session gets it live, and the take is kept when you disarm. The DAW doesn't need
+  to be playing: arming is enough to play live, and the take lands at the song position
+  where you armed. Your MIDI also passes through, so your own instrument keeps playing.
+- **Receive MIDI**: put farwire on a track in front of an instrument, or wherever your
+  DAW lets you route a plugin's MIDI output to one, and pick someone's MIDI channel.
+  While they play, their notes come out of farwire's MIDI output after the jitter
+  buffer, so your instrument plays live. Once they stop, their take plays from your
+  timeline in time with your transport, like a MIDI clip. **MIDI thru** passes your
+  own keyboard through as well.
+
+Notes, velocity, sustain and other controllers, aftertouch, program changes and pitch
+bend all travel. System messages (clock, SysEx) don't. Nothing is left hanging:
+farwire sends note offs for anything it is still sounding when the player stops, when
+you switch channels or modes, and when your transport stops, jumps or loops. A take
+that ends with a key down gets a note off at its end.
+
+The MIDI is sealed with the room key like the audio. Finished takes are published with
+a hash the owner signs, so a forged note can't slip into someone's take. Live timing
+keeps the player's spacing exactly. After each pause of a second or more, the delay is
+reset to the jitter buffer, so it doesn't creep when two computers' clocks differ
+slightly.
+
+A plugin's MIDI output goes wherever your DAW sends it. Reaper and Bitwig can route it
+to an instrument; not every DAW routes MIDI out of an effect plugin, so check yours.
+Remote MIDI is tested through the plugin's own code and in the dev server's virtual
+DAWs, but nobody has played it in a real DAW yet.
+
+## The plugin window and its development environment
+
+The plugin window starts with the **meeting**: the session's name and status, the
+relay, the invite link and short code (each with a Copy button), everyone in the
+session, and every channel in it, live ones in red. Below that is the
+**development environment**, then your mode, channel and effects. Relay, name and
+feature server settings sit under "Connection settings".
+
+The first farwire instance a DAW loads starts a development environment inside the
+DAW, shared by every instance in it:
+
+- a relay on this computer, `127.0.0.1:7447` (or a free port), which keeps its
+  sessions on disk so a saved project finds its session again;
+- the **virtual mixer** on `http://127.0.0.1:7460/` (or the next free port): the
+  dev server's mixer, with one **Virtual DAW**. That's a second producer whose DAW
+  has farwire on four tracks: a tone it sends, a keyboard it sends, a track that
+  plays you, and an instrument your MIDI plays.
+
+A fresh instance (no relay or session saved in the project, and no `FARWIRE_JOIN`)
+goes into "Dev session" on the local relay.
+The first one starts it, and the others join. The Virtual DAW joins whatever session
+your instances are in on the local relay. So with nothing else running, you're in a
+session with another DAW that has the same plugin. Send from your DAW and its mixer
+plays you; arm its tone or play its keyboard and you hear it in yours. Click the link
+in the window to open the mixer.
+
+A session on another relay is a real meeting, and the Virtual DAW stays out of it
+unless you click **Add the virtual DAW to this session**. A project that already names a
+relay or a session keeps it, even when that relay is on `127.0.0.1:7447`. `FARWIRE_DEV=0` in the DAW's environment turns the development
+environment off.
+
+**Typing in the window.** Many DAWs (Ableton Live, Cubase, FL Studio; this showed up
+first on Windows) keep keystrokes and pass them to a VST3 plugin through `IPlugView::onKeyDown`. nih-plug
+refused them, so nothing could be typed. Now those keys go to whichever text box has
+focus (`vendor/nih_plug_egui/src/keys.rs`), Ctrl+C, X and V included. When no text box
+has focus, the host keeps them, so the space bar still starts the transport. CLAP has
+no such call; there the window takes focus when a text box is clicked.
+
+To see the window without a DAW:
+
+    cargo run --release -p farwire-plugin --features standalone --example standalone -- --backend dummy
+
+(on Linux this needs the ALSA and JACK development packages).
 
 ## Dev server: virtual DAWs
 
@@ -108,7 +189,15 @@ on Ana's Send instance and press **Play** in her DAW; Ben's Receive track plays 
 Stop, and once the take arrives, play Ben's transport over the same spot to hear it
 from his timeline.
 
-    cargo dev --daws 4                 four DAWs (the first sends, the rest receive)
+MIDI works the same way. Each DAW has an on-screen keyboard that plays into a track
+you choose (click the keys, or type A W S E D F T G Y H U J K, with Z and X for the
+octave), and any track can have a built-in **Instrument**, a small synth that plays
+whatever MIDI comes out of its inserts. The first DAW starts with a **Keys** track (Send
+MIDI), and the others with a **Remote keys** track (Receive MIDI and an instrument).
+Arm Ana's Send MIDI, play her keyboard, and Ben's instrument plays it: you see his keys
+light up and hear it if you **Listen**. Disarm, and Ben's transport plays the take.
+
+    cargo dev --daws 4                 four DAWs (the first sends audio and MIDI, the rest receive)
     cargo dev --rate 44100 --block 64  defaults for new DAWs
     cargo dev --relay host:7447        use a running relay instead of a built-in one
     cargo dev --relay-bind 0.0.0.0:7447  let real DAWs on other machines join too
@@ -127,7 +216,9 @@ pages can't drive it.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
 - `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file), write and read tokens, HTTPS with a self-signed certificate, untrusted certificates and mixed schemes refused.
 - `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread; banner messages following the server, kept during an outage, gone when no server is set; the plugin sending its token over HTTPS, and showing a refused token.
-- `devhost` (`api.rs`): two virtual DAWs at 48 and 44.1 kHz put in one session by the dev server; the receiver hears the take live, then plays it from its own timeline.
+- `core/tests/midi.rs`: MIDI takes arrive live then as the signed, published event list; only voice messages travel; repeated live frames aren't doubled; a published list arriving before its end op is adopted; a forged list is refused; MIDI is sealed inside a room.
+- `devhost` (`api.rs`): two virtual DAWs at 48 and 44.1 kHz put in one session by the dev server; the receiver hears the take live, then plays it from its own timeline. Ana's on-screen keyboard plays the instrument in Ben's DAW live, then from the take on Ben's transport. `synth.rs`: the instrument and its sustain pedal.
+- `plugin/tests/midi.rs`: a keyboard at 48 kHz playing an instrument at 44.1 kHz through a real relay: live with the played spacing to the sample, the held note released when the player stops, the take placed on the receiver's timeline with a closing note off, no allocation on the audio thread. Also: notes released when the transport jumps or stops, MIDI thru, releasing notes when the mode changes, and resetting live timing after a pause.
 - `plugin/tests/bridge.rs`: joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
 
 ## Remote features (preloaded effects)
@@ -316,6 +407,14 @@ and automated tests. A session saved in the project always wins.
   them live through a jitter buffer. Finished takes are rendered with the
   shared effects, converted to your sample rate, and played at the song
   position they were recorded at when your transport runs.
+- **Send MIDI:** while Record is armed, the MIDI coming into the plugin is timestamped
+  against the start of the take and handed to the network thread, which sends it out
+  every couple of milliseconds. The take's complete event list is published when you
+  disarm. MIDI passes through.
+- **Receive MIDI:** live events arrive through their own ring. The audio thread plays
+  them out of the plugin's MIDI output at the player's spacing, a jitter buffer later.
+  Finished takes are converted to your sample rate and played from your timeline. The
+  audio thread keeps track of every note it has sounding, so it can release them.
 - **Saved with the project:** relay, room, names, mode and channel choices.
   Your signing key is stored once per machine, not in the project.
 
@@ -323,6 +422,10 @@ and automated tests. A session saved in the project always wins.
 
 - No Audio Unit (Logic, GarageBand) or AAX (Pro Tools) build.
 - Mono: recording sums to mono, and Receive plays mono on all outputs.
+- MIDI channels need everyone in the session on a version with remote MIDI. Older
+  versions ignore MIDI channels; they don't break.
+- Receive MIDI plays one MIDI channel per farwire instance. For two players, use two
+  instances.
 - Live audio is 8-bit mu-law over TCP. It is a placeholder for Opus over UDP;
   finished takes are always lossless.
 - No transport sync between DAWs. Takes land at the song position they were
