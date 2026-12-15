@@ -376,7 +376,9 @@ Sessions work like meeting rooms:
 
 ## Testing it the way a DAW loads it
 
-CI loads the built universal plugin on a macOS runner:
+CI builds on GitHub's Intel macOS runners (`macos-15-intel`), which start sooner than
+the Apple Silicon ones, and loads the built universal plugin there. The tests and
+validators run its Intel half; its Apple Silicon half is built but not run in CI:
 
 1. **pluginval**, strictness 10, on `farwire.vst3`: loading, the editor, processing,
    state save and restore, automation, parameter thread safety, bus layouts and fuzzing.

@@ -1,5 +1,8 @@
 # Builds farwire.vst3 and farwire.clap for macOS (universal: Intel + Apple Silicon), plus
 # the relay, command-line producer and feature server, then loads the plug-in in pluginval.
+# Runs on GitHub's Intel macOS runners (macos-15-intel): the Apple Silicon ones often
+# kept jobs waiting for a machine, and cancelled some. Rust builds the Apple Silicon half
+# of the universal binaries on Intel; the tests and validators run the Intel half.
 # Push a tag like v0.1.0 to also publish a GitHub release with the zip attached.
 name: build
 
@@ -13,7 +16,7 @@ on:
 jobs:
   plugin:
     name: macos-universal
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -137,7 +140,7 @@ jobs:
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: [plugin, module]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/download-artifact@v4
         with:
