@@ -118,10 +118,16 @@ check at another `latest.txt` (empty turns it off). Code: `plugin/src/update.rs`
 
 ## Remote MIDI: play someone else's instrument
 
-farwire has two MIDI modes next to the audio ones:
+farwire has two MIDI modes next to the audio ones. The download holds two plug-ins:
+**farwire**, an audio effect, and **farwire MIDI**, the same plug-in presented to the
+DAW as an instrument, which starts in Send MIDI. Use farwire MIDI for MIDI. Many DAWs
+(Ableton Live, FL Studio and others) give an audio effect no MIDI at all, so a keyboard
+never reaches farwire there; an instrument on a MIDI track always gets it.
 
-- **Send MIDI**: put farwire on a MIDI or instrument track that your keyboard plays.
-  Arm **Record**, and what you play goes into your own shared MIDI channel. Everyone in
+- **Send MIDI**: put **farwire MIDI** on a MIDI or instrument track that your keyboard
+  plays, and arm that track in the DAW so the keyboard reaches it. The panel shows
+  **MIDI from your DAW: N notes** as they arrive; if it stays at "No MIDI from your DAW
+  yet" while you play, the DAW isn't passing your keyboard to farwire. Arm **Record**, and what you play goes into your own shared MIDI channel. Everyone in
   the session gets it live, and the take is kept when you disarm. The DAW doesn't need
   to be playing: arming is enough to play live, and the take lands at the song position
   where you armed. Your MIDI also passes through, so your own instrument keeps playing.
@@ -146,8 +152,10 @@ slightly.
 
 A plugin's MIDI output goes wherever your DAW sends it. Reaper and Bitwig can route it
 to an instrument; not every DAW routes MIDI out of an effect plugin, so check yours.
-Remote MIDI is tested through the plugin's own code and in the dev server's virtual
-DAWs, but nobody has played it in a real DAW yet.
+Remote MIDI is tested through the plugin's own code, in the dev server's virtual
+DAWs, and (in farwire-windows' Linux host tests) in Carla, where a JACK MIDI keyboard
+plays into Send MIDI and another producer receives the notes live. Nobody has played
+it in a commercial DAW yet.
 
 ## The plugin window and its development environment
 
@@ -490,11 +498,12 @@ CI builds on GitHub's Intel macOS runners (`macos-15-intel`), which start sooner
 the Apple Silicon ones, and loads the built universal plugin there. The tests and
 validators run its Intel half; its Apple Silicon half is built but not run in CI:
 
-1. **pluginval**, strictness 10, on `farwire.vst3`: loading, the editor, processing,
+1. **pluginval**, strictness 10, on `farwire.vst3` (both farwire and farwire MIDI): loading, the editor, processing,
    state save and restore, automation, parameter thread safety, bus layouts and fuzzing.
 2. **clap-validator** on `farwire.clap`.
 
-The Linux host tests (Ardour's scanner, two instances in Carla through a relay,
+The Linux host tests (Ardour's scanner, which must list farwire MIDI as an
+instrument; two instances in Carla through a relay; a MIDI keyboard into Send MIDI;
 window screenshots) stay in the Windows repo, which runs them on Linux. Not covered
 here: a real Mac DAW session, Audio Unit hosts.
 
