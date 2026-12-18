@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Builds farwire on this Mac and installs farwire.vst3 and farwire.clap so your DAW can load them.
+# Installs the latest farwire release (farwire.vst3 and farwire.clap) so your DAW can load them.
 #
-#   ./install-macos.sh              build (if needed) and install for your user
+#   ./install-macos.sh              install the latest release for your user
 #   ./install-macos.sh --system     install for every user on this Mac (asks for your password)
+#   ./install-macos.sh --build      build from this source checkout instead (a -dev version, never updated)
 #   ./install-macos.sh --uninstall  remove farwire from both the user and system plug-in folders
 #
-# From a source checkout, the first run installs what is missing:
+# From a source checkout it downloads the latest release from GitHub and checks its SHA-256.
+# A release has a version number and updates itself from the plugin window.
+# With --build, the first run installs what is missing:
 #   - Apple's Command Line Tools (a macOS prompt; a few minutes)
 #   - Rust (through rustup, into your user folder), with the Intel and Apple Silicon targets
 # then builds a universal plug-in (Intel + Apple Silicon) and copies it to:
@@ -26,13 +29,20 @@ SYSTEM_CLAP="/Library/Audio/Plug-Ins/CLAP"
 TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
 BINS=(relay session feature-server)
 
+# The release the plugin itself updates from.
+LATEST_URL="https://github.com/mike-boodoo/farwire-macos/releases/latest/download/latest.txt"
+PLATFORM=macos-universal
+
 SYSTEM=0
 UNINSTALL=0
+BUILD=0
+VERSION=""
 for arg in "$@"; do
   case "$arg" in
     --system) SYSTEM=1 ;;
     --uninstall) UNINSTALL=1 ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --build) BUILD=1 ;;
+    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -72,6 +82,28 @@ if [ -d "$ROOT/farwire.vst3" ] && [ -e "$ROOT/farwire.clap" ]; then
   BUILT="$ROOT"
   step "Using the plug-ins that came with this download"
   done_ "$BUILT"
+elif [ "$BUILD" = 0 ]; then
+  step "Downloading the latest farwire release"
+  latest="$(curl -fsSL "$LATEST_URL")" \
+    || die "couldn't reach $LATEST_URL. Check your internet connection, or build from source with: ./install-macos.sh --build"
+  VERSION="$(printf '%s\n' "$latest" | sed -n 's/^version[[:space:]]*//p' | head -n 1)"
+  asset="$(printf '%s\n' "$latest" | grep "^$PLATFORM " | head -n 1 || true)"
+  [ -n "$VERSION" ] && [ -n "$asset" ] || die "the latest release has no $PLATFORM build. Build from source with: ./install-macos.sh --build"
+  read -r _ sha url <<<"$asset"
+  done_ "v$VERSION"
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/farwire-install.XXXXXX")"
+  trap 'rm -rf "$WORK"' EXIT
+  curl -fsSL -o "$WORK/farwire.zip" "$url" || die "couldn't download $url"
+  got="$(shasum -a 256 "$WORK/farwire.zip" | cut -d' ' -f1)"
+  [ "$got" = "$sha" ] || die "the download doesn't match its checksum (got $got, expected $sha). Try again."
+  done_ "checksum matches"
+  BUILT="$WORK/release"
+  ditto -x -k "$WORK/farwire.zip" "$BUILT"
+  [ -d "$BUILT/farwire.vst3" ] && [ -e "$BUILT/farwire.clap" ] || die "the v$VERSION download doesn't contain farwire.vst3 and farwire.clap."
+  DIST="$ROOT/dist"
+  mkdir -p "$DIST"
+  for f in "$BUILT"/farwire-*; do [ -f "$f" ] && cp -f "$f" "$DIST/"; done
+  done_ "unpacked"
 else
   BUILT="$ROOT/target/bundled"
   [ -f "$ROOT/Cargo.toml" ] || die "no farwire.vst3 here and no source to build it from."
@@ -135,7 +167,8 @@ for pair in "farwire.vst3:$VST3" "farwire.clap:$CLAP"; do
 done
 
 echo
-printf '%sfarwire is installed.%s\n' "$G" "$R"
+if [ -n "$VERSION" ]; then printf '%sfarwire v%s is installed.%s\n' "$G" "$VERSION" "$R"; else printf '%sfarwire is installed.%s\n' "$G" "$R"; fi
+[ "$BUILD" = 1 ] && printf '  %sThis is a development build (its version ends in -dev): it is never offered updates.%s\n' "$Y" "$R"
 echo "  1. Open your DAW and rescan plug-ins (or restart it)."
 echo "  2. Add \"farwire\" as an effect on a track (VST3, or CLAP where your DAW supports it)."
 echo "  3. Open its window: start a session, or paste an invite link or code to join one."

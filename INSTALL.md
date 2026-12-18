@@ -8,9 +8,8 @@ For Windows and Linux, see [farwire-windows](https://github.com/mike-boodoo/farw
 2. Double-click **Install farwire.command**. The first time, macOS may say it can't verify
    the developer: right-click the file, choose *Open*, then *Open* again (the script isn't
    signed).
-3. From a source checkout, the first run installs Apple's Command Line Tools (macOS asks;
-   choose *Install*) and Rust if they're missing, which takes a few minutes. Then it builds
-   farwire for Intel and Apple Silicon and copies it to:
+3. From a source checkout, it downloads the latest release from GitHub, checks it, and
+   copies it to:
 
        ~/Library/Audio/Plug-Ins/VST3/farwire.vst3
        ~/Library/Audio/Plug-Ins/CLAP/farwire.clap
@@ -19,13 +18,14 @@ For Windows and Linux, see [farwire-windows](https://github.com/mike-boodoo/farw
    it skips the build and just installs.
 4. Open your DAW, rescan plug-ins, and add **farwire** as an effect on a track.
 
-Later runs only rebuild and reinstall, in a minute or two. **Uninstall farwire.command**
+**Uninstall farwire.command**
 removes it. From a source checkout, the relay server and command-line tool end up in the
 `dist` folder; a downloaded build has them next to the installer.
 
 From Terminal:
 
-    ./install-macos.sh              # install for your user
+    ./install-macos.sh              # install the latest release for your user
+    ./install-macos.sh --build      # build from this source instead (a -dev version: never offered updates)
     ./install-macos.sh --system     # install to /Library/Audio/Plug-Ins for every user (asks for your password)
     ./install-macos.sh --uninstall
 
