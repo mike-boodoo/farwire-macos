@@ -61,6 +61,7 @@ Starting points for the rewrite, from what the shared code does today:
 | `plugin/src/editor.rs` | The plugin window. |
 | `plugin/src/shared.rs` | State shared between threads, and the config saved with your project. |
 | `xtask/` | Bundler that turns the library into `.vst3` and `.clap` bundles. |
+| `web/` | The session code compiled to WebAssembly for the website's web mixer, which joins sessions by link or code from a browser. Its own workspace; see `web/README.md`. |
 | `devhost/` | `cargo dev`: the dev server on its own. The server itself is `plugin/src/devserver/`, which the plugin also runs inside the DAW (`plugin/src/devenv.rs`). |
 | `core/src/bin/session.rs` | A command-line producer: hosts a session, saves takes as WAV, can send a test tone. |
 | `install-macos.sh` | Builds (if needed) and installs the plugin; `--system`, `--uninstall`. |
