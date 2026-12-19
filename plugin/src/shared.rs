@@ -192,11 +192,15 @@ impl MidiBuf {
 pub enum ToNet {
     /// Recording started at this host timeline position. `midi`: into the MIDI channel.
     Start { pos: u64, rate: u32, midi: bool },
-    Audio { len: u16, data: [f32; CHUNK] },
+    /// Audio the track is sending, always streamed live; `take`: also part of the take
+    /// being recorded.
+    Audio { len: u16, data: [f32; CHUNK], take: bool },
     /// A MIDI message played `at` samples after the take started.
     Midi { at: u64, data: [u8; 3] },
     /// Recording stopped after `len` samples.
     Stop { len: u64 },
+    /// The live stream stopped (Record disarmed, or another mode chosen).
+    StreamEnd,
 }
 
 /// Network thread -> audio thread, for Receive MIDI's live stream.

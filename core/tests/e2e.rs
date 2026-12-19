@@ -27,15 +27,19 @@ fn b_sees_the_take_live_then_gets_the_lossless_copy() {
     let take = a.start_take(ch, 96_000, SAMPLE_RATE).unwrap();
     let dry = tone(48_000);
 
-    for (i, chunk) in dry.chunks(480).enumerate() {
+    let mut heard = Vec::new();
+    for chunk in dry.chunks(480) {
         a.push_audio(chunk).unwrap();
+        a.push_live(ch, SAMPLE_RATE, chunk);
         deliver(&mut a, &mut b);
-        // B's copy grows chunk by chunk while A is still recording.
-        assert_eq!(b.takes[&take].samples.len(), (i + 1) * 480);
+        // B hears each piece while A is still recording.
+        let (rate, got) = b.take_live(&ch).unwrap();
+        assert_eq!(rate, SAMPLE_RATE);
+        assert_eq!(got.len(), chunk.len());
+        heard.extend(got);
     }
-    let live = &b.takes[&take];
-    assert!(!live.lossless);
-    let worst = live.samples.iter().zip(&dry).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(b.takes.get(&take).map_or(true, |t| !t.lossless), "only the live copy so far");
+    let worst = heard.iter().zip(&dry).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
     assert!(worst > 0.0 && worst < 0.05, "live copy should be close but lossy, worst error {worst}");
 
     // Attribution and timeline position travel with the take.

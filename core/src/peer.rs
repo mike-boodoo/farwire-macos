@@ -47,6 +47,41 @@ pub enum Frame {
     /// far, sent every 50 ms while frames arrive. The relay compares it with what it has
     /// sent, and stops sending live audio to someone it's piling up for. Not relayed.
     Received { bytes: u64 },
+    /// The live stream from someone's channel: whatever their track plays, continuously,
+    /// whether or not they're recording a take. `at` counts samples from when this stream
+    /// started. Sent sealed, not kept.
+    Live { channel: OpId, at: u64, rate: u32, mulaw: Vec<u8> },
+    /// One piece of a finished take's lossless audio (`Blob` in pieces, so live audio can
+    /// go in between): samples `at..at + pcm.len()` of `total`, whose hash is `hash`.
+    BlobPart { hash: [u8; 32], total: u64, at: u64, pcm: Vec<f32> },
+}
+
+/// Samples per `BlobPart`: 4 KB, small enough that live audio never waits long behind one.
+pub const BLOB_PART: usize = 1024;
+/// Longest take accepted, in samples (half an hour at 48 kHz).
+const MAX_TAKE_SAMPLES: u64 = 48_000 * 60 * 30;
+/// Most unfinished takes being pieced together at once.
+const MAX_PARTIAL_BLOBS: usize = 64;
+
+/// Someone's live stream as it arrives.
+#[derive(Default)]
+pub struct LiveIn {
+    pub rate: u32,
+    /// Arrived and not yet taken by `take_live`; at most two seconds' worth.
+    pub samples: Vec<f32>,
+    /// Where the stream is up to: the next sample expected.
+    pub next_at: u64,
+    /// Frames received: changes whenever anything arrives.
+    pub frames: u64,
+    /// They said the stream ended, and nothing has come since.
+    pub ended: bool,
+}
+
+/// A finished take arriving in pieces.
+struct PartialBlob {
+    pcm: Vec<f32>,
+    have: Vec<bool>,
+    missing: usize,
 }
 
 pub struct TakeAudio {
@@ -109,6 +144,11 @@ pub struct Peer {
     authored: Vec<Frame>,
     recording: Option<Recording>,
     stray_blobs: Vec<([u8; 32], Vec<f32>)>,
+    partial_blobs: HashMap<[u8; 32], PartialBlob>,
+    /// Live streams arriving, by channel.
+    pub live_in: HashMap<OpId, LiveIn>,
+    /// Samples this peer has streamed so far (the next `Frame::Live`'s `at`).
+    live_at: u64,
     stray_midi: Vec<([u8; 32], Vec<MidiEvent>)>,
     pub room: Option<RoomCtx>,
     /// People knocking on a room this peer hosts: actor -> name they gave.
@@ -137,6 +177,9 @@ impl Peer {
             authored: Vec::new(),
             recording: None,
             stray_blobs: Vec::new(),
+            partial_blobs: HashMap::new(),
+            live_in: HashMap::new(),
+            live_at: 0,
             stray_midi: Vec::new(),
             room: None,
             knocks: BTreeMap::new(),
@@ -390,16 +433,29 @@ impl Peer {
         Ok(rec.take)
     }
 
-    /// Feed captured audio: kept at full quality locally, streamed compressed to everyone else.
+    /// Adds captured audio to the take being recorded, at full quality. Nothing is sent
+    /// until the take ends: everyone hears it live through `push_live`.
     pub fn push_audio(&mut self, pcm: &[f32]) -> Result<(), &'static str> {
         let rec = self.recording.as_ref().ok_or("not recording")?;
         let buf = self.takes.get_mut(&rec.take).expect("recording take exists");
-        let offset = buf.samples.len() as u64;
         buf.samples.extend_from_slice(pcm);
-        let take = rec.take;
-        let frame = self.wire(Frame::Audio { take, offset, mulaw: audio::mulaw_encode(pcm) }, false);
-        self.outbox.push(frame);
         Ok(())
+    }
+
+    /// Streams what `channel` is playing, compressed, to everyone else. Call it all the
+    /// time the track is being sent, recording or not, so the stream never stops; an empty
+    /// `pcm` says it has ended.
+    pub fn push_live(&mut self, channel: OpId, rate: u32, pcm: &[f32]) {
+        let at = self.live_at;
+        self.live_at += pcm.len() as u64;
+        let frame = self.wire(Frame::Live { channel, at, rate, mulaw: audio::mulaw_encode(pcm) }, false);
+        self.outbox.push(frame);
+    }
+
+    /// Takes what has arrived of `channel`'s live stream since last time.
+    pub fn take_live(&mut self, channel: &OpId) -> Option<(u32, Vec<f32>)> {
+        let li = self.live_in.get_mut(channel)?;
+        Some((li.rate, std::mem::take(&mut li.samples)))
     }
 
     /// Stops recording, publishes the take's hash, and ships the lossless audio.
@@ -412,9 +468,18 @@ impl Peer {
         let pcm = self.takes[&rec.take].samples.clone();
         let hash = audio::hash_pcm(&pcm);
         self.local(Body::EndTake { channel: rec.channel, take: rec.take, len_samples: pcm.len() as u64, hash })?;
-        let blob = self.wire(Frame::Blob { hash, pcm }, true);
-        self.authored.push(blob.clone());
-        self.outbox.push(blob);
+        // In pieces, so live audio can go in between.
+        let total = pcm.len() as u64;
+        for (i, piece) in pcm.chunks(BLOB_PART).enumerate() {
+            let part = self.wire(Frame::BlobPart { hash, total, at: (i * BLOB_PART) as u64, pcm: piece.to_vec() }, true);
+            self.authored.push(part.clone());
+            self.outbox.push(part);
+        }
+        if pcm.is_empty() {
+            let blob = self.wire(Frame::Blob { hash, pcm }, true);
+            self.authored.push(blob.clone());
+            self.outbox.push(blob);
+        }
         self.blob_version += 1;
         Ok(rec.take)
     }
@@ -448,7 +513,13 @@ impl Peer {
                         if let Some(inner) = room::open(&key, &nonce, &ct).and_then(|pt| bincode::deserialize::<Frame>(&pt).ok()) {
                             if matches!(
                                 inner,
-                                Frame::Op(_) | Frame::Audio { .. } | Frame::Blob { .. } | Frame::Midi { .. } | Frame::MidiBlob { .. }
+                                Frame::Op(_)
+                                    | Frame::Audio { .. }
+                                    | Frame::Blob { .. }
+                                    | Frame::BlobPart { .. }
+                                    | Frame::Live { .. }
+                                    | Frame::Midi { .. }
+                                    | Frame::MidiBlob { .. }
                             ) {
                                 self.handle_plain(inner);
                             }
@@ -510,6 +581,12 @@ impl Peer {
         }
     }
 
+    fn accept_blob(&mut self, hash: [u8; 32], pcm: Vec<f32>) {
+        if audio::hash_pcm(&pcm) == hash && !self.stray_blobs.iter().any(|(h, _)| *h == hash) {
+            self.stray_blobs.push((hash, pcm));
+        }
+    }
+
     fn handle_plain(&mut self, frame: Frame) {
         match frame {
             Frame::Op(signed) => {
@@ -537,9 +614,63 @@ impl Peer {
                 }
                 buf.samples[offset as usize..end].copy_from_slice(&pcm);
             }
-            Frame::Blob { hash, pcm } => {
-                if audio::hash_pcm(&pcm) == hash && !self.stray_blobs.iter().any(|(h, _)| *h == hash) {
-                    self.stray_blobs.push((hash, pcm));
+            Frame::Blob { hash, pcm } => self.accept_blob(hash, pcm),
+            Frame::BlobPart { hash, total, at, pcm } => {
+                let piece = BLOB_PART as u64;
+                if total == 0 || total > MAX_TAKE_SAMPLES || at % piece != 0 || at >= total || pcm.len() as u64 != piece.min(total - at) {
+                    return;
+                }
+                if self.stray_blobs.iter().any(|(h, _)| *h == hash) {
+                    return;
+                }
+                if !self.partial_blobs.contains_key(&hash) && self.partial_blobs.len() >= MAX_PARTIAL_BLOBS {
+                    return;
+                }
+                let parts = total.div_ceil(piece) as usize;
+                let p = self
+                    .partial_blobs
+                    .entry(hash)
+                    .or_insert_with(|| PartialBlob { pcm: vec![0.0; total as usize], have: vec![false; parts], missing: parts });
+                if p.pcm.len() as u64 != total {
+                    return; // pieces that disagree about the length: not ours to sort out
+                }
+                let i = (at / piece) as usize;
+                if p.have[i] {
+                    return;
+                }
+                p.have[i] = true;
+                p.missing -= 1;
+                p.pcm[at as usize..at as usize + pcm.len()].copy_from_slice(&pcm);
+                if p.missing == 0 {
+                    let p = self.partial_blobs.remove(&hash).expect("just used");
+                    self.accept_blob(hash, p.pcm);
+                }
+            }
+            Frame::Live { channel, at, rate, mulaw } => {
+                if !self.session.channels.get(&channel).map_or(false, |c| !c.midi) || rate == 0 || rate > 384_000 {
+                    return;
+                }
+                let li = self.live_in.entry(channel).or_default();
+                if mulaw.is_empty() {
+                    // The end of their stream: stop now rather than wait out the silence.
+                    li.ended = true;
+                    li.frames += 1;
+                    return;
+                }
+                if at < li.next_at && li.next_at - at < rate as u64 * 2 && li.rate == rate {
+                    return; // already had it
+                }
+                // Anything else is new: the stream carried on, skipped (frames dropped on the
+                // way), or started again from zero (their plugin restarted).
+                li.rate = rate;
+                li.next_at = at + mulaw.len() as u64;
+                li.frames += 1;
+                li.ended = false;
+                li.samples.extend(audio::mulaw_decode(&mulaw));
+                let most = rate as usize * 2;
+                if li.samples.len() > most {
+                    let extra = li.samples.len() - most;
+                    li.samples.drain(..extra);
                 }
             }
             Frame::Midi { take, first, events } => {

@@ -96,11 +96,13 @@ Sessions work like meetings.
    - a **code** like `482-913-0571`: whoever types it waits until you press
      "Let in".
 3. The other producer: paste the link or the code under "Join a session".
-4. Producer A: choose Send mode on the track you want to share, arm Record in
-   the plugin, and press play in the DAW. Stopping the DAW ends the take.
+4. Producer A: choose Send mode on the track you want to share and arm Record
+   in the plugin. The track now streams live, playing or not. Press play in
+   the DAW to record a take; stopping the DAW ends the take.
 5. Producer B: on a new track, choose Receive mode and pick A's channel. B
-   hears A live while A records. After the take ends it plays back in time
-   with B's transport, from the same song position A recorded at.
+   hears A live whenever A's Record is armed. When A disarms, A's finished
+   takes play back in time with B's transport, from the same song position A
+   recorded at.
 6. Either producer can add Low-pass, High-pass or Gain to the shared channel.
    Everyone hears the same chain, and each effect shows who added it.
 

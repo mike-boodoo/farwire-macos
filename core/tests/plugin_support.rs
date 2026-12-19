@@ -144,7 +144,7 @@ fn relay_dedupes_resent_frames_and_survives_restart() {
             got.push(f);
         }
     }
-    let kept = got.iter().filter(|f| matches!(f, Frame::Op(_) | Frame::Blob { .. })).count();
+    let kept = got.iter().filter(|f| matches!(f, Frame::Op(_) | Frame::Blob { .. } | Frame::BlobPart { .. })).count();
     assert_eq!(kept, a.authored().len());
 
     // A fresh relay on the same data dir serves the same session.

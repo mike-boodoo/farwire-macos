@@ -437,10 +437,17 @@ fn recording_waits_for_the_transport_and_survives_a_full_ring() {
     let gains = vec![1.0f32; BLOCK];
     let mut buf = vec![0.1f32; BLOCK];
 
-    // Armed but stopped: nothing is recorded.
+    // Armed but stopped: streamed live, but no take is recorded.
     let info = BlockInfo { mode: Mode::Send, record: true, playing: false, pos: Some(0), jitter_samples: 0, input_thru: false, preview: false };
     rt.process(&mut [&mut buf[..]], &info, &gains, &[], &mut mo);
-    assert!(from_rt.pop().is_err());
+    let mut streamed = 0;
+    while let Ok(msg) = from_rt.pop() {
+        match msg {
+            farwire_plugin::shared::ToNet::Audio { len, take: false, .. } => streamed += len as usize,
+            _ => panic!("only live audio while stopped"),
+        }
+    }
+    assert_eq!(streamed, BLOCK);
 
     // Playing: Start then audio, until the tiny ring is full.
     let info = BlockInfo { playing: true, ..info };
@@ -463,4 +470,117 @@ fn recording_waits_for_the_transport_and_survives_a_full_ring() {
     }
     assert!(saw_stop);
     assert!(!shared.recording.load(Ordering::Relaxed));
+}
+
+/// A TCP proxy in front of `relay` that carries at most `bytes_per_sec` each way on each
+/// connection, like a home connection's upload. Returns its address.
+fn slow_link(relay: &str, bytes_per_sec: usize) -> String {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let relay = relay.to_string();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = std::net::TcpStream::connect(&relay) else { continue };
+            for (mut from, mut to) in [(client.try_clone().unwrap(), server.try_clone().unwrap()), (server, client)] {
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    let started = Instant::now();
+                    let mut sent = 0usize;
+                    while let Ok(n) = from.read(&mut buf) {
+                        if n == 0 || to.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        sent += n;
+                        // Never ahead of the line's rate.
+                        let due = Duration::from_secs_f64(sent as f64 / bytes_per_sec as f64);
+                        if let Some(wait) = due.checked_sub(started.elapsed()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    addr
+}
+
+/// Pausing and playing again on the sending computer: what the other computer hears.
+/// Over a home-sized connection, the stream must carry on through the pause, and the
+/// audio after it must arrive promptly, not after the finished take's upload.
+#[test]
+fn pause_and_play_keeps_the_stream_going_over_a_slow_link() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || run_relay(listener, None));
+    let link = slow_link(&relay, 200_000);
+
+    let mut a = instance(&link, 48_000, Mode::Send, "Ana");
+    let mut b = instance(&link, 48_000, Mode::Receive, "Ben");
+    a.shared.send(Cmd::CreateRoom("pause and play".into()));
+    tick_until(&mut [&mut a], "Ana's session is up", |i| {
+        i[0].engine.is_connected() && i[0].shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member && r.invite_link.is_some())
+    });
+    let invite = a.shared.snapshot.lock().room.clone().unwrap().invite_link.unwrap();
+    b.shared.send(Cmd::Join(invite));
+    tick_until(&mut [&mut a, &mut b], "Ben is in", |i| {
+        i[1].shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member && r.members.len() == 2)
+    });
+
+    let gains = vec![1.0f32; BLOCK];
+    let mut mo = farwire_plugin::host::new_midi_out();
+    let tone = source(48_000, 48_000);
+    let block_time = Duration::from_secs_f64(BLOCK as f64 / 48_000.0);
+    // Ana plays 4 s, pauses for 0.3 s (still playing her instrument), then plays 3 s more.
+    let (play1, pause, play2) = (4.0, 0.3, 3.0);
+    let total = ((play1 + pause + play2) * 48_000.0 / BLOCK as f64) as usize;
+    let resume_block = ((play1 + pause) * 48_000.0 / BLOCK as f64) as usize;
+    let pause_block = (play1 * 48_000.0 / BLOCK as f64) as usize;
+    let mut heard = Vec::new(); // (block index on Ana's clock, Ben's level)
+    let mut selected = false;
+    let started = Instant::now();
+    for k in 0..total {
+        let playing = !(pause_block..resume_block).contains(&k);
+        let i = (k * BLOCK) % (tone.len() - BLOCK);
+        let mut l = tone[i..i + BLOCK].to_vec();
+        let info = BlockInfo { mode: Mode::Send, record: true, playing, pos: Some((k * BLOCK) as i64), jitter_samples: 0, input_thru: false, preview: false };
+        a.rt.process(&mut [&mut l[..]], &info, &gains, &[], &mut mo);
+        a.engine.tick();
+        b.engine.tick();
+        if !selected {
+            let ch = b.shared.snapshot.lock().channels.first().map(|c| c.id);
+            if let Some(ch) = ch {
+                let mut c = b.config.write();
+                c.receive_channel = Some((c.room.clone(), ch));
+                selected = true;
+            }
+        }
+        let mut out = vec![0.0f32; BLOCK];
+        let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 4800, input_thru: false, preview: false };
+        b.rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
+        heard.push((k, rms(&out)));
+        // Real time: the link's rate only means something against the clock.
+        if let Some(wait) = (block_time * (k as u32 + 1)).checked_sub(started.elapsed()) {
+            std::thread::sleep(wait);
+        }
+    }
+    let secs = |blocks: usize| blocks as f64 * BLOCK as f64 / 48_000.0;
+    let sounding = |from: usize, to: usize| heard[from..to].iter().filter(|(_, r)| *r > 0.05).count() as f64 / (to - from) as f64;
+    let first_after_resume = heard[resume_block..].iter().position(|(_, r)| *r > 0.05);
+    eprintln!(
+        "heard {:.0}% of the first take's last second, {:.0}% of the pause, {:.0}% after playing again; first sound {} after resuming",
+        100.0 * sounding(pause_block - 188, pause_block),
+        100.0 * sounding(pause_block, resume_block),
+        100.0 * sounding(resume_block, total),
+        first_after_resume.map_or("never".to_string(), |b| format!("{:.2} s", secs(b)))
+    );
+    assert!(sounding(pause_block, resume_block) > 0.6, "the pause stops the stream");
+    let first = first_after_resume.expect("nothing heard after playing again");
+    assert!(secs(first) < 0.3, "{:.2} s of silence after playing again", secs(first));
+    assert!(sounding(resume_block, total) > 0.9, "gaps after playing again");
+    // The first take's full-quality copy still gets there, in the room live audio left.
+    tick_until(&mut [&mut a, &mut b], "Ben gets the whole first take", |i| {
+        i[1].shared.timeline.load().clips.iter().any(|c| c.samples.len() >= pause_block * BLOCK - BLOCK)
+    });
 }

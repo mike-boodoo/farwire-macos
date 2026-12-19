@@ -15,15 +15,13 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FRAME: usize = 256 * 1024 * 1024;
-/// Frames queued per client before live audio starts being dropped for it.
-const CLIENT_QUEUE: usize = 4096;
 /// Short codes point at their room for this long after they're claimed.
 const CODE_LIFETIME_SECS: u64 = 30 * 24 * 3600;
 /// Each code lookup waits this long, so guessing codes is slow.
@@ -36,7 +34,7 @@ const MAX_BROWSE: usize = 200;
 /// and sending it only keeps everything after it late too.
 const LIVE_LAG_LIMIT: Duration = Duration::from_millis(250);
 /// How often a client says how much it has received.
-const ACK_EVERY: Duration = Duration::from_millis(50);
+const ACK_EVERY: Duration = Duration::from_millis(20);
 /// Round trips this recent decide a connection's own delay.
 const TRIP_WINDOW: Duration = Duration::from_secs(10);
 /// Most undelivered messages tracked per client.
@@ -206,7 +204,7 @@ pub fn read_frame(stream: &mut impl Read) -> io::Result<Frame> {
 
 /// Frames the relay keeps for people who join later.
 fn is_kept(frame: &Frame) -> bool {
-    matches!(frame, Frame::Op(_) | Frame::Blob { .. } | Frame::Sealed { persist: true, .. } | Frame::Door(_))
+    matches!(frame, Frame::Op(_) | Frame::Blob { .. } | Frame::BlobPart { .. } | Frame::Sealed { persist: true, .. } | Frame::Door(_))
 }
 
 // ---- connections -----------------------------------------------------------------
@@ -261,8 +259,7 @@ impl Conn {
 
 struct Member {
     id: u64,
-    queue: SyncSender<Arc<Vec<u8>>>,
-    flow: Arc<Mutex<Flow>>,
+    pipe: Arc<Pipe>,
 }
 
 /// How far behind one client is: what the relay has queued for it against what the
@@ -279,6 +276,10 @@ struct Flow {
     trips: std::collections::VecDeque<(Instant, Duration)>,
     /// Live frames not sent because the client was behind.
     dropped: u64,
+    /// (when, bytes acked by then), over the last second: how fast the line delivers.
+    deliveries: std::collections::VecDeque<(Instant, u64)>,
+    /// Recent delivery rates in bytes per second, the best of which is the line's speed.
+    rates: std::collections::VecDeque<(Instant, f64)>,
 }
 
 impl Flow {
@@ -309,9 +310,34 @@ impl Flow {
         if let Some(at) = newest {
             self.trips.push_back((now, now.duration_since(at)));
         }
+        self.deliveries.push_back((now, self.acked));
+        while self.deliveries.front().map_or(false, |(t, _)| now.duration_since(*t) > RATE_SPAN) {
+            self.deliveries.pop_front();
+        }
+        if let (Some(&(t0, b0)), Some(&(t1, b1))) = (self.deliveries.front(), self.deliveries.back()) {
+            let span = t1.duration_since(t0).as_secs_f64();
+            if span >= 0.2 {
+                self.rates.push_back((now, (b1 - b0) as f64 / span));
+            }
+        }
+        while self.rates.len() > 1 && self.rates.front().map_or(false, |(t, _)| now.duration_since(*t) > TRIP_WINDOW) {
+            self.rates.pop_front();
+        }
         while self.trips.len() > 1 && self.trips.front().map_or(false, |(t, _)| now.duration_since(*t) > TRIP_WINDOW) {
             self.trips.pop_front();
         }
+    }
+
+    /// Whether a big message may go now without queueing up more than the line delivers
+    /// in a round trip plus `BULK_LAG`. Unknown speeds start small and grow as acks show more.
+    fn bulk_room(&self, now: Instant) -> bool {
+        if self.lag(now) >= BULK_LAG {
+            return false;
+        }
+        let rate = self.rates.iter().map(|(_, r)| *r).fold(0.0, f64::max);
+        let base = self.trips.iter().map(|(_, d)| *d).min().unwrap_or(Duration::ZERO);
+        let window = (rate * (base + BULK_LAG).as_secs_f64()) as u64;
+        self.queued - self.acked < window.max(BULK_WINDOW_MIN)
     }
 
     /// How much longer than the connection's own round trip the oldest undelivered message has waited.
@@ -319,6 +345,193 @@ impl Flow {
         let Some(&(_, at)) = self.marks.front() else { return Duration::ZERO };
         let base = self.trips.iter().map(|(_, d)| *d).min().unwrap_or(Duration::ZERO);
         now.duration_since(at).saturating_sub(base)
+    }
+}
+
+// ---- one connection's outgoing side ---------------------------------------------------
+
+/// Which line a message waits in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Class {
+    /// Acks: tiny, sent first.
+    Control,
+    /// Live audio and MIDI: next, unless it's already too late to be any use.
+    Live,
+    /// Everything else (session changes, finished takes), in order. Big pieces only go
+    /// while the line has room, so they never hold live audio up.
+    Kept,
+}
+
+impl Class {
+    fn of(frame: &Frame) -> Class {
+        match frame {
+            Frame::Received { .. } => Class::Control,
+            Frame::Sealed { persist: false, .. } | Frame::Audio { .. } | Frame::Live { .. } | Frame::Midi { .. } => Class::Live,
+            _ => Class::Kept,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Outbox {
+    control: std::collections::VecDeque<Arc<Vec<u8>>>,
+    live: std::collections::VecDeque<(Instant, Arc<Vec<u8>>)>,
+    kept: std::collections::VecDeque<Arc<Vec<u8>>>,
+    /// No more messages; with `flush`, what's kept is still written first.
+    closed: bool,
+    flush: bool,
+    /// Without acks to measure the line by: when the next big piece may go.
+    next_bulk: Option<Instant>,
+}
+
+/// One connection's outgoing messages, written by their own thread in order of
+/// priority, and what the other end says it has received.
+struct Pipe {
+    out: Mutex<Outbox>,
+    ready: std::sync::Condvar,
+    flow: Mutex<Flow>,
+    /// Bytes read from the other end on this connection, told to it every `ACK_EVERY`.
+    received: AtomicU64,
+    /// Send acks: always for a client; for the relay, once the client has acked (so it
+    /// understands them: older plugins would drop the connection at an unknown frame).
+    ack: AtomicBool,
+    /// The writer has stopped (the connection failed or was closed).
+    done: AtomicBool,
+}
+
+/// Messages longer than this are pieces of finished takes: they wait for room on the line.
+const BULK_MIN: usize = 2 * 1024;
+/// Big pieces go only while what's in flight has waited less than this beyond the round trip.
+const BULK_LAG: Duration = Duration::from_millis(30);
+/// Bytes a connection of unknown speed may have in flight; grows as acks show the speed.
+const BULK_WINDOW_MIN: u64 = 8 * 1024;
+/// How far back delivery speed is measured.
+const RATE_SPAN: Duration = Duration::from_secs(1);
+/// Without acks, big pieces go at most this fast (bytes per second).
+const BULK_FALLBACK_RATE: f64 = 256_000.0;
+/// Live messages waiting at most; older ones are dropped first.
+const LIVE_QUEUE: usize = 1024;
+/// Kept messages a connection may fall behind by before it is given up on (it reconnects).
+/// Takes go in 4 KB pieces, so this is hours of audio.
+const KEPT_QUEUE: usize = 1 << 20;
+
+impl Pipe {
+    fn new(ack: bool) -> Arc<Pipe> {
+        Arc::new(Pipe {
+            out: Mutex::default(),
+            ready: std::sync::Condvar::new(),
+            flow: Mutex::default(),
+            received: AtomicU64::new(0),
+            ack: AtomicBool::new(ack),
+            done: AtomicBool::new(false),
+        })
+    }
+
+    /// Queues a message. False if the connection is closed, or (kept messages) too far behind.
+    fn push(&self, class: Class, msg: Arc<Vec<u8>>) -> bool {
+        self.push_with_limit(class, msg, true)
+    }
+
+    fn push_with_limit(&self, class: Class, msg: Arc<Vec<u8>>, limit: bool) -> bool {
+        let mut o = self.out.lock().unwrap();
+        if o.closed || self.done.load(Ordering::Relaxed) {
+            return false;
+        }
+        match class {
+            Class::Control => o.control.push_back(msg),
+            Class::Live => {
+                if o.live.len() >= LIVE_QUEUE {
+                    o.live.pop_front();
+                }
+                o.live.push_back((Instant::now(), msg));
+            }
+            Class::Kept => {
+                if limit && o.kept.len() >= KEPT_QUEUE {
+                    return false;
+                }
+                o.kept.push_back(msg);
+            }
+        }
+        drop(o);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Stops the writer; with `flush`, after writing what's kept.
+    fn close(&self, flush: bool) {
+        let mut o = self.out.lock().unwrap();
+        o.closed = true;
+        o.flush = flush;
+        drop(o);
+        self.ready.notify_one();
+    }
+
+    /// The other end says how much it has received.
+    fn acked(&self, bytes: u64) {
+        self.flow.lock().unwrap().ack(bytes, Instant::now());
+    }
+
+    /// The next message to write, waiting for one; None once closed.
+    fn next(&self, last_ack: &mut (Instant, u64)) -> Option<Arc<Vec<u8>>> {
+        let mut o = self.out.lock().unwrap();
+        loop {
+            let now = Instant::now();
+            if o.closed && !(o.flush && !o.kept.is_empty()) {
+                return None;
+            }
+            if self.ack.load(Ordering::Relaxed) && now.duration_since(last_ack.0) >= ACK_EVERY {
+                let got = self.received.load(Ordering::Relaxed);
+                if got > last_ack.1 {
+                    *last_ack = (now, got);
+                    return Some(Arc::new(encode(&Frame::Received { bytes: got })));
+                }
+            }
+            if let Some(m) = o.control.pop_front() {
+                return Some(m);
+            }
+            let (lag, measured, room) = {
+                let f = self.flow.lock().unwrap();
+                (f.lag(now), f.acking, f.bulk_room(now))
+            };
+            while let Some((at, m)) = o.live.pop_front() {
+                if o.closed || now.duration_since(at) > LIVE_LAG_LIMIT || lag > LIVE_LAG_LIMIT {
+                    // Too late to be any use, and sending it would only make what follows late too.
+                    self.flow.lock().unwrap().dropped += 1;
+                    continue;
+                }
+                return Some(m);
+            }
+            if let Some(m) = o.kept.front() {
+                let len = m.len();
+                let go = len <= BULK_MIN
+                    || o.closed
+                    || if measured { room } else { o.next_bulk.map_or(true, |t| now >= t) };
+                if go {
+                    if len > BULK_MIN && !measured {
+                        o.next_bulk = Some(now + Duration::from_secs_f64(len as f64 / BULK_FALLBACK_RATE));
+                    }
+                    return o.kept.pop_front();
+                }
+            }
+            // Nothing that may go now: wait for more, or for the line to clear.
+            let wait = if o.kept.is_empty() { ACK_EVERY } else { Duration::from_millis(5) };
+            o = self.ready.wait_timeout(o, wait).unwrap().0;
+        }
+    }
+
+    /// Writes until closed or the connection fails, then shuts `socket` (so the reader stops too).
+    fn run(self: Arc<Self>, mut writer: Box<dyn Write + Send>, socket: Option<TcpStream>) {
+        let mut last_ack = (Instant::now(), 0u64);
+        while let Some(msg) = self.next(&mut last_ack) {
+            if writer.write_all(&msg).and_then(|_| writer.flush()).is_err() {
+                break;
+            }
+            self.flow.lock().unwrap().queued(msg.len(), Instant::now());
+        }
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(s) = socket {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
@@ -652,44 +865,30 @@ impl Relay {
             _ => return,
         };
         let _ = conn.socket.set_read_timeout(None);
-        let Conn { mut reader, mut writer, socket } = conn;
+        let Conn { mut reader, writer, socket } = conn;
 
-        let flow = Arc::new(Mutex::new(Flow::default()));
-        // One writer thread per client, so a slow client never stalls the room.
-        let (queue, outgoing) = sync_channel::<Arc<Vec<u8>>>(CLIENT_QUEUE);
-        let closer = socket.try_clone();
-        let _ = thread::Builder::new().name("farwire-relay-writer".into()).spawn(move || {
-            for msg in outgoing {
-                if writer.write_all(&msg).is_err() {
-                    break;
-                }
-            }
-            // Either the socket failed or the room dropped this client: close it so
-            // the client notices and reconnects.
-            if let Ok(s) = closer {
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            }
-        });
+        // One writer thread per client, so a slow client never stalls the room. When it
+        // stops (the socket failed or the room dropped this client) it closes the socket,
+        // so the client notices and reconnects.
+        let pipe = Pipe::new(false);
+        let p = pipe.clone();
+        let closer = socket.try_clone().ok();
+        let _ = thread::Builder::new().name("farwire-relay-writer".into()).spawn(move || p.run(writer, closer));
 
         {
             let mut rooms = self.rooms.lock().unwrap();
             let r = rooms.entry(room.clone()).or_insert_with(|| Room::open(self.data_dir.as_deref(), &room));
             let backlog = r.log.clone();
             // Replay without holding the lock if the backlog is bigger than the queue.
-            r.members.push(Member { id, queue: queue.clone(), flow: flow.clone() });
-            drop(rooms);
+            // The whole history goes first, however long it is.
             for msg in backlog {
-                let len = msg.len();
-                if queue.send(msg).is_err() {
-                    return;
-                }
-                flow.lock().unwrap().queued(len, Instant::now());
+                pipe.push_with_limit(Class::Kept, msg, false);
             }
-            // From here the room holds the only sender, so removing this member closes its socket.
-            drop(queue);
+            r.members.push(Member { id, pipe: pipe.clone() });
         }
 
         while let Ok(raw) = read_raw(&mut reader) {
+            pipe.received.fetch_add(raw.len() as u64 + 4, Ordering::Relaxed);
             let kind = bincode::deserialize::<Frame>(&raw);
             match &kind {
                 Ok(Frame::Listing(l)) => {
@@ -701,13 +900,15 @@ impl Relay {
                     continue;
                 }
                 Ok(Frame::Received { bytes }) => {
-                    flow.lock().unwrap().ack(*bytes, Instant::now());
+                    // It understands acks: tell it what has arrived from it, too.
+                    pipe.ack.store(true, Ordering::Relaxed);
+                    pipe.acked(*bytes);
                     continue;
                 }
                 _ => {}
             }
             let keep = kind.as_ref().map_or(false, is_kept);
-            let relayed = keep || matches!(kind, Ok(Frame::Audio { .. }) | Ok(Frame::Sealed { .. }));
+            let relayed = keep || matches!(kind, Ok(Frame::Audio { .. }) | Ok(Frame::Live { .. }) | Ok(Frame::Sealed { .. }));
             if !relayed {
                 continue;
             }
@@ -724,32 +925,24 @@ impl Relay {
                 }
                 r.log.push(msg.clone());
             }
-            let now = Instant::now();
+            let class = if keep { Class::Kept } else { Class::Live };
             r.members.retain(|m| {
                 if m.id == id {
                     return true;
                 }
-                let mut flow = m.flow.lock().unwrap();
-                if !keep && flow.lag(now) > LIVE_LAG_LIMIT {
-                    // Behind: skip live audio until what's in flight has arrived.
-                    flow.dropped += 1;
+                // Live messages it's too far behind for are dropped by its writer. If it
+                // can't keep up with what's kept, drop it: it will reconnect and replay.
+                if m.pipe.push(class, msg.clone()) {
                     return true;
                 }
-                match m.queue.try_send(msg.clone()) {
-                    Ok(()) => {
-                        flow.queued(msg.len(), now);
-                        true
-                    }
-                    // A lagging client loses live audio but stays connected.
-                    Err(TrySendError::Full(_)) if !keep => true,
-                    // If it can't keep up with ops, drop it; it will reconnect and replay.
-                    Err(_) => false,
-                }
+                m.pipe.close(false);
+                false
             });
         }
         if let Some(r) = self.rooms.lock().unwrap().get_mut(&room) {
             r.members.retain(|m| m.id != id);
         }
+        pipe.close(false);
         self.listings.lock().unwrap().release(id);
         let _ = socket.shutdown(std::net::Shutdown::Both);
     }
@@ -856,14 +1049,12 @@ fn room_history(relay: &str, room: &str) -> io::Result<Vec<Vec<u8>>> {
 // ---- the client --------------------------------------------------------------------
 
 pub struct Client {
-    writer: Box<dyn Write + Send>,
+    /// Written by its own thread: live audio first, finished takes as the line allows,
+    /// and every `ACK_EVERY` how much has arrived, so the relay can hold live audio back
+    /// when it's piling up on the way here.
+    pipe: Arc<Pipe>,
     socket: TcpStream,
     pub incoming: Receiver<Frame>,
-    /// Bytes received from the relay, counted as they arrive; told to the relay every
-    /// `ACK_EVERY` so it can hold live audio back when it's piling up on the way here.
-    received: Arc<AtomicU64>,
-    acked: u64,
-    last_ack: Instant,
 }
 
 impl Client {
@@ -876,20 +1067,28 @@ impl Client {
         conn.writer.write_all(&encode(&Frame::Hello { room: room.into() }))?;
         conn.writer.flush()?;
         conn.socket.set_read_timeout(None)?;
+        let _ = conn.socket.set_write_timeout(Some(Duration::from_secs(30)));
         let mut reader = conn.reader;
         let (tx, incoming) = channel();
-        let received = Arc::new(AtomicU64::new(0));
-        let counter = received.clone();
+        let pipe = Pipe::new(true);
+        let p = pipe.clone();
         thread::spawn(move || {
             while let Ok(raw) = read_raw(&mut reader) {
-                counter.fetch_add(raw.len() as u64 + 4, Ordering::Relaxed);
+                p.received.fetch_add(raw.len() as u64 + 4, Ordering::Relaxed);
                 let Ok(frame) = bincode::deserialize(&raw) else { break };
+                if let Frame::Received { bytes } = frame {
+                    p.acked(bytes); // how much of what we sent has reached the relay
+                    continue;
+                }
                 if tx.send(frame).is_err() {
                     break;
                 }
             }
         });
-        Ok(Self { writer: conn.writer, socket: conn.socket, incoming, received, acked: 0, last_ack: Instant::now() })
+        let p = pipe.clone();
+        let closer = conn.socket.try_clone().ok();
+        thread::Builder::new().name("farwire-client-writer".into()).spawn(move || p.run(conn.writer, closer))?;
+        Ok(Self { pipe, socket: conn.socket, incoming })
     }
 
     /// Checks that a relay answers, and how long a round trip takes.
@@ -944,28 +1143,21 @@ impl Client {
         reply
     }
 
+    /// Queues a frame for the relay: live audio goes ahead of everything else.
     pub fn send(&mut self, frame: &Frame) -> io::Result<()> {
-        self.writer.write_all(&encode(frame))
-    }
-
-    /// Tells the relay how much has arrived, at most every `ACK_EVERY`.
-    pub fn ack(&mut self) -> io::Result<()> {
-        let got = self.received.load(Ordering::Relaxed);
-        if got > self.acked && self.last_ack.elapsed() >= ACK_EVERY {
-            self.writer.write_all(&encode(&Frame::Received { bytes: got }))?;
-            self.acked = got;
-            self.last_ack = Instant::now();
+        if self.pipe.push(Class::of(frame), Arc::new(encode(frame))) {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the connection to the relay is closed"))
         }
-        Ok(())
     }
 
     /// Sends everything the peer has queued and feeds it everything that has arrived.
     /// Returns an error once the connection is gone.
     pub fn sync(&mut self, peer: &mut Peer) -> io::Result<()> {
         for frame in peer.outbox.drain(..) {
-            self.writer.write_all(&encode(&frame))?;
+            self.send(&frame)?;
         }
-        self.ack()?;
         loop {
             match self.incoming.try_recv() {
                 Ok(frame) => peer.handle(frame),
@@ -980,6 +1172,11 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        // What's kept (a finished take) is still written; then the writer closes the socket.
+        if self.pipe.done.load(Ordering::Relaxed) {
+            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        } else {
+            self.pipe.close(true);
+        }
     }
 }
