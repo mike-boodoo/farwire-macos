@@ -311,7 +311,8 @@ impl WebSession {
     /// Changes whenever anything the page shows may have changed.
     #[wasm_bindgen(getter)]
     pub fn version(&self) -> String {
-        let live: usize = self.peer.takes.values().filter(|t| !t.lossless).map(|t| t.samples.len()).sum();
+        let live: u64 = self.peer.takes.values().filter(|t| !t.lossless).map(|t| t.samples.len() as u64).sum::<u64>()
+            + self.peer.live_in.values().map(|l| l.frames).sum::<u64>();
         format!("{}:{}:{}:{}", self.peer.session.version, self.peer.blob_version, self.peer.knocks.len(), live)
     }
 
@@ -426,6 +427,20 @@ impl WebSession {
         parse_op(take)
             .and_then(|t| self.peer.takes.get(&t))
             .map_or(Vec::new(), |t| t.samples.get(from..).unwrap_or(&[]).to_vec())
+    }
+
+    /// A channel's live stream: the samples that arrived since the last call (taking
+    /// them), at `liveRate`. Empty when nothing new came; the stream runs whether or not
+    /// its owner is recording.
+    #[wasm_bindgen(js_name = liveSamples)]
+    pub fn live_samples(&mut self, channel: &str) -> Vec<f32> {
+        parse_op(channel).and_then(|c| self.peer.take_live(&c)).map_or(Vec::new(), |(_, pcm)| pcm)
+    }
+
+    /// The sample rate of a channel's live stream; 0 if it has none.
+    #[wasm_bindgen(js_name = liveRate)]
+    pub fn live_rate(&self, channel: &str) -> u32 {
+        parse_op(channel).and_then(|c| self.peer.live_in.get(&c)).map_or(0, |l| l.rate)
     }
 
     /// Display name, for everyone in the session.

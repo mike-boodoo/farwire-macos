@@ -527,11 +527,13 @@ and automated tests. A session saved in the project always wins.
           ▲                                     │
           └──── live ring / finished-take timeline ◀┘
 
-- **Send mode:** while Record is armed and the DAW is playing, the track is
-  summed to mono and handed to the network thread. That thread streams it live,
-  then sends the lossless take with a signed hash when you stop. The track's
-  own audio passes through untouched.
-- **Receive mode:** while the chosen channel's owner is recording, you hear
+- **Send mode:** while Record is armed, the track is summed to mono and
+  handed to the network thread, which streams it live whether or not the DAW
+  is playing. While the DAW plays, it is also recorded as a take; when you
+  stop, the lossless take goes out with a signed hash, in 4 KB pieces that
+  only use the room live audio leaves. The track's own audio passes through
+  untouched.
+- **Receive mode:** while the chosen channel's owner is streaming, you hear
   them live through a jitter buffer. Finished takes are rendered with the
   shared effects, converted to your sample rate, and played at the song
   position they were recorded at when your transport runs.

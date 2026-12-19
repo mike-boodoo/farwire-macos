@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 /// Recorded audio is sent to the relay in pieces of about 10 ms.
 const SEND_PIECE_MS: u32 = 10;
+/// A live stream that has been silent this long has stopped.
+const LIVE_QUIET: Duration = Duration::from_millis(400);
 const PARAM_SEND_INTERVAL: Duration = Duration::from_millis(50);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
 const PEAK_POINTS: usize = 240;
@@ -55,8 +57,7 @@ struct CachedClip {
 }
 
 struct LiveFeed {
-    take: OpId,
-    forwarded: usize,
+    channel: OpId,
     rate: u32,
     chain: Vec<ResolvedFx>,
     gain_db: f32,
@@ -100,6 +101,10 @@ pub struct Engine {
     graveyard: Vec<(Instant, Arc<Timeline>)>,
     live: Option<LiveFeed>,
     live_tmp: Vec<f32>,
+    /// Own audio waiting to go out live.
+    live_send: Vec<f32>,
+    /// Each incoming live stream's frame count when it last changed, and when that was.
+    live_seen: HashMap<OpId, (u64, Instant)>,
     live_out: Vec<f32>,
     midi_clip_cache: HashMap<OpId, CachedMidiClip>,
     live_midi: Option<LiveMidiFeed>,
@@ -153,6 +158,8 @@ impl Engine {
             graveyard: Vec::new(),
             live: None,
             live_tmp: Vec::new(),
+            live_send: Vec::new(),
+            live_seen: HashMap::new(),
             live_out: Vec::new(),
             midi_clip_cache: HashMap::new(),
             live_midi: None,
@@ -661,7 +668,11 @@ impl Engine {
                     self.rec_waiting = Some((pos, rate, midi, 0));
                     self.try_start_take();
                 }
-                ToNet::Audio { len, data } => {
+                ToNet::Audio { len, data, take } => {
+                    self.stream_live(&data[..len as usize]);
+                    if !take {
+                        continue;
+                    }
                     if let Some(w) = self.rec_waiting.as_mut() {
                         w.3 += len as u64; // not recorded: the take starts this much later
                     }
@@ -678,6 +689,7 @@ impl Engine {
                         self.pending_midi.push(MidiEvent { at, data });
                     }
                 }
+                ToNet::StreamEnd => self.end_stream(),
                 ToNet::Stop { len } => {
                     self.rec_waiting = None;
                     if self.rec_take.is_some() {
@@ -694,6 +706,33 @@ impl Engine {
             let _ = self.peer.push_midi(&self.pending_midi);
             self.pending_midi.clear();
         }
+    }
+
+    /// Sends the track's audio live, a piece at a time, whether or not a take is recording.
+    fn stream_live(&mut self, pcm: &[f32]) {
+        let piece = (self.host_rate * SEND_PIECE_MS / 1000).max(1) as usize;
+        self.live_send.extend_from_slice(pcm);
+        if self.live_send.len() < piece {
+            return;
+        }
+        let ch = if self.replica_matches_room() { self.ensure_own_channel(false) } else { None };
+        if let Some(ch) = ch {
+            self.peer.push_live(ch, self.host_rate, &self.live_send);
+        }
+        self.live_send.clear();
+    }
+
+    /// Sends what's left of the live stream and says it has ended, so listeners stop at
+    /// once instead of waiting out the silence.
+    fn end_stream(&mut self) {
+        let ch = if self.replica_matches_room() { self.ensure_own_channel(false) } else { None };
+        if let Some(ch) = ch {
+            if !self.live_send.is_empty() {
+                self.peer.push_live(ch, self.host_rate, &self.live_send);
+            }
+            self.peer.push_live(ch, self.host_rate, &[]);
+        }
+        self.live_send.clear();
     }
 
     /// Starts the take the audio thread is recording, once there is a channel to put it in.
@@ -898,58 +937,78 @@ impl Engine {
     }
 
     fn update_live(&mut self, focus: Option<OpId>) {
-        let live_take = focus.and_then(|ch_id| {
-            let ch = &self.peer.session.channels[&ch_id];
-            ch.takes
-                .iter()
-                .filter(|(id, t)| t.end.is_none() && self.peer.takes.contains_key(id))
-                .map(|(id, t)| (*id, t.sample_rate))
-                .last()
-        });
-        let Some((take, rate)) = live_take else {
-            self.live = None;
-            self.shared.live_active.store(false, Ordering::Release);
+        self.note_live_arrivals();
+        let stream = focus.and_then(|ch| self.peer.live_in.get(&ch).map(|li| (ch, li.rate, self.streaming(&ch))));
+        let Some((ch_id, rate, streaming)) = stream else {
+            self.stop_live();
             return;
         };
-        let ch_id = focus.expect("live take implies a focus channel");
         let chain = self.peer.session.fx_chain(&ch_id);
         let gain_db = self.peer.session.channels[&ch_id].print_gain_db.value;
-        let have = self.peer.takes[&take].samples.len();
-
-        let restart = self.live.as_ref().map_or(true, |l| l.take != take);
+        let restart = self.live.as_ref().map_or(true, |l| l.channel != ch_id || l.rate != rate);
         if restart {
-            // Join at the live edge rather than replaying what was already recorded.
+            // Join at the live edge: what piled up before is already late.
+            let _ = self.peer.take_live(&ch_id);
             self.live = Some(LiveFeed {
-                take,
-                forwarded: have,
+                channel: ch_id,
                 rate,
                 chain: chain.clone(),
                 gain_db,
                 fx: FxState::new(&chain, rate),
                 resampler: Resampler::new(rate, self.host_rate),
             });
+            self.shared.live_active.store(false, Ordering::Release);
+            return;
         }
-        let feed = self.live.as_mut().expect("just set");
+        let feed = self.live.as_mut().expect("checked above");
+        if !streaming {
+            // They stopped streaming: the finished takes play again.
+            let _ = self.peer.take_live(&ch_id);
+            self.shared.live_active.store(false, Ordering::Release);
+            return;
+        }
         if feed.chain != chain || feed.gain_db != gain_db {
             feed.fx = FxState::new(&chain, feed.rate);
             feed.chain = chain;
             feed.gain_db = gain_db;
         }
-        if have > feed.forwarded {
+        let Some((_, pcm)) = self.peer.take_live(&ch_id) else { return };
+        if !pcm.is_empty() {
             let gain = audio::db_to_lin(feed.gain_db);
             self.live_tmp.clear();
-            self.live_tmp.extend_from_slice(&self.peer.takes[&take].samples[feed.forwarded..have]);
+            self.live_tmp.extend_from_slice(&pcm);
             feed.fx.process(&mut self.live_tmp);
             self.live_tmp.iter_mut().for_each(|s| *s *= gain);
             self.live_out.clear();
             feed.resampler.process(&self.live_tmp, &mut self.live_out);
-            feed.forwarded = have;
             let room = self.io.live.slots().min(self.live_out.len());
             if let Ok(chunk) = self.io.live.write_chunk_uninit(room) {
                 chunk.fill_from_iter(self.live_out.iter().copied());
             }
         }
         self.shared.live_active.store(true, Ordering::Release);
+    }
+
+    fn note_live_arrivals(&mut self) {
+        let now = Instant::now();
+        for (ch, li) in &self.peer.live_in {
+            let seen = self.live_seen.entry(*ch).or_insert((li.frames, now));
+            if seen.0 != li.frames {
+                *seen = (li.frames, now);
+            }
+        }
+    }
+
+    /// Whether someone's live stream is coming in: something arrived lately, and it wasn't
+    /// the end of it.
+    fn streaming(&self, ch: &OpId) -> bool {
+        let ended = self.peer.live_in.get(ch).map_or(true, |li| li.ended);
+        !ended && self.live_seen.get(ch).map_or(false, |(_, t)| t.elapsed() <= LIVE_QUIET)
+    }
+
+    fn stop_live(&mut self) {
+        self.live = None;
+        self.shared.live_active.store(false, Ordering::Release);
     }
 
     // ---- editor snapshot --------------------------------------------------
@@ -959,6 +1018,7 @@ impl Engine {
             return;
         }
         self.last_snapshot = Instant::now();
+        self.note_live_arrivals();
         let s = &self.peer.session;
         let me = self.peer.actor();
         let view = |id: &OpId| {
@@ -969,7 +1029,8 @@ impl Engine {
                 owner: s.name_of(&ch.owner),
                 mine: ch.owner == me,
                 takes: ch.takes.len(),
-                live: ch.takes.values().any(|t| t.end.is_none()),
+                live: ch.takes.values().any(|t| t.end.is_none())
+                    || self.streaming(id),
                 midi: ch.midi,
             }
         };

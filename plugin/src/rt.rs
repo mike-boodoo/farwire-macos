@@ -40,6 +40,10 @@ pub struct RtState {
     live_midi: rtrb::Consumer<LiveMidi>,
     rate: u32,
     recording: bool,
+    /// Send mode with Record on: the track streams live, playing or not.
+    streaming: bool,
+    /// The stream stopped and the network thread hasn't been told yet.
+    end_pending: bool,
     /// The take being recorded is on a MIDI channel.
     rec_midi: bool,
     /// `free_pos` when the take started, for MIDI positions and the take's length.
@@ -93,6 +97,8 @@ impl RtState {
             live_midi,
             rate,
             recording: false,
+            streaming: false,
+            end_pending: false,
             rec_midi: false,
             rec_clock0: 0,
             stop_pending: false,
@@ -209,6 +215,17 @@ impl RtState {
             Mode::SendMidi if info.record => Some(true),
             _ => None,
         };
+        let streaming = info.mode == Mode::Send && info.record;
+        if self.streaming && !streaming {
+            self.flush_chunk();
+            self.end_pending = true;
+        }
+        if streaming {
+            self.end_pending = false;
+        } else if self.end_pending && self.to_net.push(ToNet::StreamEnd).is_ok() {
+            self.end_pending = false;
+        }
+        self.streaming = streaming;
         self.retry_stop();
         if self.recording && want != Some(self.rec_midi) {
             if !self.rec_midi {
@@ -221,6 +238,8 @@ impl RtState {
         }
         if let Some(midi) = want {
             if !self.recording && !self.stop_pending {
+                // Audio before the take starts is live only: keep it out of the take's chunks.
+                self.flush_chunk();
                 let start = info.pos.unwrap_or(self.free_pos).max(0) as u64;
                 if self.to_net.push(ToNet::Start { pos: start, rate: self.rate, midi }).is_ok() {
                     self.recording = true;
@@ -234,7 +253,7 @@ impl RtState {
     }
 
     fn process_block(&mut self, channels: &mut [&mut [f32]], off: usize, n: usize, pos: Option<i64>, info: &BlockInfo, gains: &[f32]) {
-        if self.recording && !self.rec_midi {
+        if self.streaming {
             self.capture(channels, off, n);
         }
 
@@ -306,7 +325,8 @@ impl RtState {
         if self.chunk_len == 0 {
             return;
         }
-        let msg = ToNet::Audio { len: self.chunk_len as u16, data: self.chunk };
+        let take = self.recording && !self.rec_midi;
+        let msg = ToNet::Audio { len: self.chunk_len as u16, data: self.chunk, take };
         if self.to_net.push(msg).is_err() {
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
         }
