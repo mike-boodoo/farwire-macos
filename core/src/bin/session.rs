@@ -72,9 +72,11 @@ fn main() {
                         .map(|i| 0.5 * (2.0 * std::f32::consts::PI * hz * i as f32 / SAMPLE_RATE as f32).sin())
                         .collect();
                     peer.push_audio(&pcm).unwrap();
+                    peer.push_live(state.0, SAMPLE_RATE, &pcm);
                     state.1 = due;
                 }
                 if state.1 >= total {
+                    peer.push_live(state.0, SAMPLE_RATE, &[]);
                     peer.end_take().unwrap();
                     println!("sent: tone take finished");
                     tone_done = true;

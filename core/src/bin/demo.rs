@@ -63,9 +63,11 @@ fn main() {
         println!("[A] recording on \"A: guitar\"");
         for chunk in dry.chunks(CHUNK) {
             me.push_audio(chunk).unwrap();
+            me.push_live(ch, SAMPLE_RATE, chunk);
             net.sync(&mut me).unwrap();
             thread::sleep(Duration::from_millis(10));
         }
+        me.push_live(ch, SAMPLE_RATE, &[]);
         me.end_take().unwrap();
         net.sync(&mut me).unwrap();
         println!("[A] take ended, lossless audio sent");
@@ -94,21 +96,24 @@ fn main() {
         let mut fx_added = false;
         let mut shown = 0usize;
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut heard: Vec<f32> = Vec::new();
         let take = loop {
             net.sync(&mut me).unwrap();
-            let live = me.takes.iter().next().map(|(id, t)| (*id, t.channel, t.samples.len(), t.lossless));
-            if let Some((take, ch, len, lossless)) = live {
-                let secs = len / (SAMPLE_RATE as usize / 2);
-                if secs > shown && !lossless {
+            if let Some(ch) = me.session.channels.keys().next().copied() {
+                if let Some((_, pcm)) = me.take_live(&ch) {
+                    heard.extend(pcm);
+                }
+                let secs = heard.len() / (SAMPLE_RATE as usize / 2);
+                if secs > shown {
                     shown = secs;
-                    let bars: String = audio::peaks(&me.takes[&take].samples, SAMPLE_RATE as usize / 16)
+                    let bars: String = audio::peaks(&heard, SAMPLE_RATE as usize / 16)
                         .iter()
                         .map(|p| [' ', '.', ':', '|', '#'][((p * 10.0) as usize).min(4)])
                         .collect();
                     let owner = me.session.channels[&ch].owner;
-                    println!("[B] live from {} {:.1}s [{bars}]", short(&owner), len as f32 / SAMPLE_RATE as f32);
+                    println!("[B] live from {} {:.1}s [{bars}]", short(&owner), heard.len() as f32 / SAMPLE_RATE as f32);
                 }
-                if !fx_added && len > SAMPLE_RATE as usize / 2 {
+                if !fx_added && heard.len() > SAMPLE_RATE as usize / 2 {
                     let lp = me.add_fx(ch, FxKind::LowPass, 1.0).unwrap();
                     me.set_fx_param(ch, lp, "cutoff_hz", 700.0).unwrap();
                     let g = me.add_fx(ch, FxKind::Gain, 2.0).unwrap();
@@ -116,10 +121,10 @@ fn main() {
                     fx_added = true;
                     println!("[B] added low-pass 700 Hz and +4 dB while A is still recording");
                 }
-                if lossless {
-                    println!("[B] live copy replaced by A's lossless take");
-                    break take;
-                }
+            }
+            if let Some(take) = me.takes.iter().find(|(_, t)| t.lossless).map(|(id, _)| *id) {
+                println!("[B] live copy replaced by A's lossless take");
+                break take;
             }
             assert!(Instant::now() < deadline, "timed out waiting for the take");
             thread::sleep(Duration::from_millis(5));
