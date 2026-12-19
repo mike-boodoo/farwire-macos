@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>farwire: open sessions</title>
+<title>farwire: public sessions</title>
 <style>
   :root {
     --bg: #15171a; --panel: #1e2125; --line: #2c3036; --text: #e6e8eb; --dim: #9aa1aa;
@@ -47,15 +47,8 @@
   .tag:hover { border-color: var(--amber); color: var(--amber); }
   .join { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
   .code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 15px; letter-spacing: 0.04em; margin-right: 4px; }
-  .mine { font-size: 12px; color: var(--amber); }
+  .host { color: var(--dim); font-size: 13px; margin-top: 2px; }
   .empty { color: var(--dim); text-align: center; padding: 28px 12px; border: 1px dashed var(--line); border-radius: 10px; }
-  form { display: grid; gap: 10px; }
-  .row { display: grid; grid-template-columns: 170px 1fr; gap: 10px; }
-  @media (max-width: 560px) { .row { grid-template-columns: 1fr; } }
-  label { font-size: 13px; color: var(--dim); display: block; margin-bottom: 4px; }
-  .note { color: var(--dim); font-size: 13px; }
-  #listResult { font-size: 14px; min-height: 20px; }
-  .ok { color: var(--green); } .err { color: var(--red); }
   .how { color: var(--dim); font-size: 14px; }
   .how ol { padding-left: 20px; margin: 6px 0; }
   .toast {
@@ -68,8 +61,8 @@
 </head>
 <body>
 <main>
-  <h1><span>farwire</span> open sessions</h1>
-  <p class="lede">Sessions that are open right now on this relay. Find one, copy its join link, and paste it into <b>Join</b> in the farwire plugin. The host lets you in.</p>
+  <h1><span>farwire</span> public sessions</h1>
+  <p class="lede">Sessions that are public right now on this relay. Find one, copy its join link, and paste it into <b>Join</b> in the farwire plugin. The host lets you in.</p>
 
   <div class="search">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -78,17 +71,10 @@
   <div id="status">Loading…</div>
   <div id="results"></div>
 
-  <h2>List your session</h2>
-  <form id="listForm">
-    <div class="row">
-      <div><label for="code">Session code</label><input id="code" name="code" placeholder="123-456-7890" required></div>
-      <div><label for="title">Title</label><input id="title" name="title" maxlength="80" placeholder="Late-night lofi, need a bassist" required></div>
-    </div>
-    <div><label for="tags">Tags, separated by commas (up to 6)</label><input id="tags" name="tags" placeholder="lofi, bass, 85 bpm, Ableton"></div>
-    <div><button class="primary" type="submit">List it</button></div>
-    <div id="listResult"></div>
-  </form>
-  <p class="note">Your code is next to <b>Code</b> in the farwire plugin window when you host on this relay (or paste what its <b>Copy</b> button gives you). Your session must be open in your DAW. Listing it makes the code public, so anyone can knock, but nobody gets in unless you accept them. It's listed until you take it down, or until the session has been empty for 10 minutes (at most a day).</p>
+  <div class="how">
+    <h2>Listing your session</h2>
+    <p>In the farwire plugin, open your session's <b>Meeting</b> and switch <b>Visibility</b> to <b>Public</b>, with a title and tags. It's listed here while you're connected, and goes when you switch it back or leave. Anyone who finds it can ask to join; you still say yes or no.</p>
+  </div>
 
   <div class="how">
     <h2>Joining a session</h2>
@@ -105,8 +91,6 @@
 const $ = (id) => document.getElementById(id);
 const scheme = location.protocol === "https:" ? "farwire+wss://" : "farwire+ws://";
 const joinLink = (code) => `${scheme}${location.host}/c/${code}`;
-const mine = () => { try { return JSON.parse(localStorage.getItem("farwire-listings") || "{}") || {}; } catch { return {}; } };
-const saveMine = (m) => localStorage.setItem("farwire-listings", JSON.stringify(m));
 
 function el(tag, attrs = {}, ...kids) {
   const e = document.createElement(tag);
@@ -139,29 +123,16 @@ async function copy(text, what) {
   catch { prompt(`Copy the ${what.toLowerCase()}:`, text); }
 }
 
-async function takeDown(code) {
-  const token = mine()[code];
-  const body = new URLSearchParams({ code, token });
-  let r;
-  try { r = await fetch("/sessions/remove", { method: "POST", body }); }
-  catch { toast("Couldn't reach the relay. Try again."); return; }
-  // Keep the token unless the listing is gone, so a failed try can be repeated.
-  if (r.ok || r.status === 404) { const m = mine(); delete m[code]; saveMine(m); }
-  toast(r.ok ? "Taken down" : r.status === 404 ? "It was already gone" : "Couldn't take it down. Try again.");
-  refresh();
-}
-
 function render(list, q) {
   const box = $("results");
   box.replaceChildren();
   $("status").textContent = list.length
-    ? `${list.length} open session${list.length === 1 ? "" : "s"}${q ? ` matching “${q}”` : ""}`
+    ? `${list.length} public session${list.length === 1 ? "" : "s"}${q ? ` matching “${q}”` : ""}`
     : "";
   if (!list.length) {
-    box.append(el("div", { class: "empty" }, q ? `No open sessions match “${q}”.` : "No sessions are listed right now. List yours below."));
+    box.append(el("div", { class: "empty" }, q ? `No public sessions match “${q}”.` : "No sessions are public right now. Hosts can make theirs public under Visibility in their Meeting."));
     return;
   }
-  const own = mine();
   for (const s of list) {
     const tags = el("div", { class: "tags" });
     for (const t of s.tags) tags.append(el("span", { class: "tag", title: "Search this tag", onclick: () => { $("q").value = t; refresh(); } }, t));
@@ -169,13 +140,11 @@ function render(list, q) {
       el("span", { class: "code" }, s.code),
       el("button", { class: "primary", onclick: () => copy(joinLink(s.code), "Join link") }, "Copy join link"),
       el("button", { onclick: () => copy(s.code, "Code") }, "Copy code"));
-    if (own[s.code]) {
-      join.append(el("span", { class: "mine" }, "Your listing"), el("button", { onclick: () => takeDown(s.code) }, "Take down"));
-    }
     box.append(el("div", { class: "card" },
       el("div", { class: "top" },
         el("div", { class: "title" }, s.title),
-        el("div", { class: "meta" }, el("span", { class: "dot" }), `${s.connected} connected · ${ago(s.listed)}`)),
+        el("div", { class: "meta" }, el("span", { class: "dot" }), `${s.people} ${s.people === 1 ? "person" : "people"} · ${ago(s.listed_secs)}`)),
+      s.host_name ? el("div", { class: "host" }, `Hosted by ${s.host_name}`) : "",
       s.tags.length ? tags : "",
       join));
   }
@@ -188,7 +157,7 @@ async function refresh() {
   const slow = setTimeout(() => { if (mySeq === seq) $("status").textContent = "Waking the relay up (this can take up to a minute)…"; }, 2500);
   try {
     const r = await fetch(`/sessions?q=${encodeURIComponent(q)}`);
-    const list = await r.json();
+    const list = (await r.json()).sessions || [];
     if (mySeq === seq) render(list, q);
   } catch {
     if (mySeq === seq) $("status").textContent = "Couldn't reach the relay. Retrying…";
@@ -199,29 +168,6 @@ async function refresh() {
 
 let typing;
 $("q").addEventListener("input", () => { clearTimeout(typing); typing = setTimeout(refresh, 200); });
-
-$("listForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const out = $("listResult");
-  // The plugin's Copy button gives a link ending in /c/<code>; take the code from it.
-  const raw = $("code").value;
-  const code = (raw.includes("/c/") ? raw.split("/c/").pop() : raw).replace(/\D/g, "");
-  const body = new URLSearchParams({ code, title: $("title").value, tags: $("tags").value });
-  const pretty = code.replace(/^(\d{3})(\d{3})(\d{4})$/, "$1-$2-$3");
-  if (mine()[pretty]) body.set("token", mine()[pretty]);
-  out.className = ""; out.textContent = "Listing…";
-  try {
-    const r = await fetch("/sessions", { method: "POST", body });
-    const res = await r.json();
-    if (!r.ok) { out.className = "err"; out.textContent = res.error; return; }
-    const m = mine(); m[res.code] = res.token; saveMine(m);
-    out.className = "ok";
-    out.textContent = `Listed. This browser can take it down again from the list.`;
-    $("q").value = ""; refresh();
-  } catch {
-    out.className = "err"; out.textContent = "Couldn't reach the relay. Try again.";
-  }
-});
 
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 15000);
