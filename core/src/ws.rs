@@ -230,6 +230,9 @@ pub fn connect(mut reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Sen
     Ok(pair(reader, writer, true))
 }
 
+/// The page at the relay's web address: search the public sessions (`relay-page.html`).
+const RELAY_PAGE: &str = include_str!("relay-page.html");
+
 /// What came in on a WebSocket port.
 pub enum Incoming {
     /// A WebSocket, and the client's address as the proxy in front reported it, if asked to trust one.
@@ -240,7 +243,8 @@ pub enum Incoming {
 
 /// Answers the HTTP request on a new connection: a WebSocket upgrade becomes a socket.
 /// A `GET` that `web` answers (given the request target, e.g. `/sessions?q=x`) gets its
-/// JSON, readable from any web page; anything else gets a short page saying what this is.
+/// JSON, readable from any web page; `/` gets the page that searches the public sessions;
+/// anything else gets a short line saying what this is.
 pub fn accept(
     mut reader: Box<dyn Read + Send>,
     mut writer: Box<dyn Write + Send>,
@@ -252,16 +256,19 @@ pub fn accept(
     let Some(key) = header(&req, "Sec-WebSocket-Key").filter(|_| upgrade) else {
         let mut first = req.lines().next().unwrap_or("").split_whitespace();
         let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or("/"));
-        match (method, web(target)) {
-            ("GET", Some(json)) => write!(
-                writer,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
-                json.len()
-            )?,
-            _ => {
-                let body = "farwire relay: connect a DAW to wss:// at this address\n";
-                write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
-            }
+        let path = target.split_once('?').map_or(target, |(p, _)| p);
+        let (kind, body) = match (method, web(target)) {
+            ("GET" | "HEAD", Some(json)) => ("application/json; charset=utf-8", json),
+            ("GET" | "HEAD", None) if path == "/" => ("text/html; charset=utf-8", RELAY_PAGE.to_string()),
+            _ => ("text/plain; charset=utf-8", "farwire relay: connect a DAW to wss:// at this address\n".to_string()),
+        };
+        write!(
+            writer,
+            "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )?;
+        if method != "HEAD" {
+            writer.write_all(body.as_bytes())?; // a HEAD answer has the headers only
         }
         writer.flush()?;
         return Ok(Incoming::Answered);

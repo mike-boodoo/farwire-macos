@@ -76,7 +76,8 @@ fn a_listed_session_can_be_found_and_leaves_with_its_host() {
     assert!(page.contains(&format!("\"code\":\"{code}\"")), "{page}");
     assert!(page.contains("Late night \\u003cjam>"), "escaped for HTML: {page}");
     assert!(http_get(web_port, "/sessions?q=techno").ends_with("{\"sessions\":[]}"));
-    assert!(http_get(web_port, "/").contains("farwire relay"));
+    assert!(http_get(web_port, "/").contains("/sessions?q="), "the search page");
+    assert!(http_get(web_port, "/healthz").contains("farwire relay"));
 
     // An update replaces it; the host unlisting takes it down.
     let listing = sign_listing(&id, &genesis, &code, "Late night jam", &[], "Ana", 3);

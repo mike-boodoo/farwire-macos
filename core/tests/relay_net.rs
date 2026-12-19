@@ -366,7 +366,39 @@ fn a_websocket_relay_answers_web_requests_with_a_page() {
     s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
     let mut page = String::new();
     s.read_to_string(&mut page).unwrap();
-    assert!(page.starts_with("HTTP/1.1 200") && page.contains("farwire relay"), "{page}");
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("farwire</span> public sessions"), "{page}");
     // And a plain TCP client (no WebSocket) is turned away rather than left hanging.
     assert!(Client::ping(&format!("127.0.0.1:{port}")).is_err());
+}
+
+/// One plain HTTP request to the relay's web port: (status line, body).
+fn http(port: u16, method: &str, target: &str, form: &str) -> (String, String) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(s, "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}", form.len()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    (head.lines().next().unwrap().to_string(), body.to_string())
+}
+
+#[test]
+fn the_relay_page_searches_the_public_list() {
+    let (_, port) = ws_relay();
+    let (status, page) = http(port, "GET", "/", "");
+    assert!(status.contains("200") && page.contains("/sessions?q="), "{status}");
+    assert_eq!(http(port, "GET", "/sessions?q=lofi", "").1, "{\"sessions\":[]}");
+    // Other paths still get the one-line answer health checks see.
+    assert!(http(port, "GET", "/healthz", "").1.starts_with("farwire relay"));
+}
+
+#[test]
+fn a_head_request_gets_headers_only() {
+    use std::io::{Read, Write};
+    let (_, port) = ws_relay();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"HEAD /healthz HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 200") && out.contains("Content-Length: ") && !out.contains("Content-Length: 0\r\n") && out.ends_with("\r\n\r\n"), "{out}");
 }
