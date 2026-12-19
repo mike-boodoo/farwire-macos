@@ -402,3 +402,81 @@ fn a_head_request_gets_headers_only() {
     s.read_to_string(&mut out).unwrap();
     assert!(out.starts_with("HTTP/1.1 200") && out.contains("Content-Length: ") && !out.contains("Content-Length: 0\r\n") && out.ends_with("\r\n\r\n"), "{out}");
 }
+
+// ---- a listener that falls behind -----------------------------------------------
+
+/// A listener stops reading for a while (its connection stalls), and still says what
+/// it has received. The relay stops sending it live frames once they'd arrive late,
+/// but still sends what's kept, and live frames flow again once it has caught up.
+#[test]
+fn a_listener_that_falls_behind_gets_no_stale_live_audio() {
+    use farwire::net::{read_frame_counted, write_frame};
+    use farwire::peer::Frame;
+    let relay = plain_relay();
+    let room = "behind";
+    let mut sender = Client::connect(&relay, room).unwrap();
+
+    let mut listener = std::net::TcpStream::connect(&relay).unwrap();
+    write_frame(&mut listener, &Frame::Hello { room: room.into() }).unwrap();
+    thread::sleep(Duration::from_millis(200));
+
+    let live = |n: u32| Frame::Sealed { persist: false, nonce: [0; 24], ct: [n.to_le_bytes().to_vec(), vec![0; 300]].concat() };
+    let number = |f: &Frame| match f {
+        Frame::Sealed { persist: false, ct, .. } => Some(u32::from_le_bytes(ct[..4].try_into().unwrap())),
+        _ => None,
+    };
+    // 3 ms of audio per frame, like live audio; the listener reads none of it for 1.5 s,
+    // telling the relay each 50 ms that it has received nothing new.
+    let (mut got, mut n) = (0u64, 0u32);
+    let start = Instant::now();
+    let mut last_ack = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        sender.send(&live(n)).unwrap();
+        n += 1;
+        if last_ack.elapsed() >= Duration::from_millis(50) {
+            write_frame(&mut listener, &Frame::Received { bytes: got }).unwrap();
+            last_ack = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    let stalled_until = n;
+    // Something kept arrives however far behind the listener is.
+    sender.send(&Frame::Sealed { persist: true, nonce: [1; 24], ct: vec![9; 16] }).unwrap();
+
+    // Catch up: read everything, saying so, while the sender carries on.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut reading = listener.try_clone().unwrap();
+    thread::spawn(move || {
+        while let Ok(f) = read_frame_counted(&mut reading) {
+            if tx.send(f).is_err() {
+                break;
+            }
+        }
+    });
+    let (mut during_stall, mut kept, mut after) = (0u32, false, Vec::new());
+    let catch_up = Instant::now();
+    while catch_up.elapsed() < Duration::from_millis(1500) {
+        sender.send(&live(n)).unwrap();
+        n += 1;
+        while let Ok((frame, len)) = rx.try_recv() {
+            got += len;
+            match number(&frame) {
+                Some(k) if k < stalled_until => during_stall += 1,
+                Some(k) => after.push(k),
+                None => kept |= matches!(frame, Frame::Sealed { persist: true, .. }),
+            }
+        }
+        if last_ack.elapsed() >= Duration::from_millis(50) {
+            write_frame(&mut listener, &Frame::Received { bytes: got }).unwrap();
+            last_ack = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(kept, "what's kept is never held back");
+    // About 500 frames were sent while it was stalled; only the first ~250 ms of them
+    // (plus how long it takes to notice) should have been sent on.
+    assert!(during_stall < stalled_until / 2, "{during_stall} of {stalled_until} stale frames were sent anyway");
+    // Afterwards live frames flow again, nearly all of them.
+    let sent_after = n - stalled_until;
+    assert!(after.len() as u32 > sent_after / 2, "only {} of {sent_after} frames after catching up", after.len());
+}

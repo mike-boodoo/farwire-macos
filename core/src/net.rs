@@ -31,6 +31,16 @@ const LOOKUP_DELAY: Duration = Duration::from_millis(250);
 /// Most sessions in the public list at once, and most returned by one search.
 const MAX_LISTINGS: usize = 2000;
 const MAX_BROWSE: usize = 200;
+/// Live frames (audio, MIDI) aren't sent to a client whose oldest undelivered frame has
+/// waited this much longer than its connection's own round trip: late audio is no use,
+/// and sending it only keeps everything after it late too.
+const LIVE_LAG_LIMIT: Duration = Duration::from_millis(250);
+/// How often a client says how much it has received.
+const ACK_EVERY: Duration = Duration::from_millis(50);
+/// Round trips this recent decide a connection's own delay.
+const TRIP_WINDOW: Duration = Duration::from_secs(10);
+/// Most undelivered messages tracked per client.
+const MAX_MARKS: usize = 65_536;
 /// A new connection has this long to finish TLS and say which room it wants.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -177,6 +187,18 @@ fn read_raw(stream: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
+/// Writes one frame (tests and tools; clients use [`Client`]).
+pub fn write_frame(stream: &mut impl Write, frame: &Frame) -> io::Result<()> {
+    stream.write_all(&encode(frame))
+}
+
+/// Reads one frame, with how many bytes it took on the wire.
+pub fn read_frame_counted(stream: &mut impl Read) -> io::Result<(Frame, u64)> {
+    let body = read_raw(stream)?;
+    let frame = bincode::deserialize(&body).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad frame"))?;
+    Ok((frame, body.len() as u64 + 4))
+}
+
 pub fn read_frame(stream: &mut impl Read) -> io::Result<Frame> {
     let body = read_raw(stream)?;
     bincode::deserialize(&body).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad frame"))
@@ -240,6 +262,64 @@ impl Conn {
 struct Member {
     id: u64,
     queue: SyncSender<Arc<Vec<u8>>>,
+    flow: Arc<Mutex<Flow>>,
+}
+
+/// How far behind one client is: what the relay has queued for it against what the
+/// client says it has received (`Frame::Received`). Clients that never say can't be
+/// measured and are never held back.
+#[derive(Default)]
+struct Flow {
+    queued: u64,
+    acked: u64,
+    acking: bool,
+    /// For messages not yet received: bytes queued up to the end of each, and when it was queued.
+    marks: std::collections::VecDeque<(u64, Instant)>,
+    /// Recent round trips (when measured, how long): the fastest is the path's own delay.
+    trips: std::collections::VecDeque<(Instant, Duration)>,
+    /// Live frames not sent because the client was behind.
+    dropped: u64,
+}
+
+impl Flow {
+    fn queued(&mut self, len: usize, now: Instant) {
+        self.queued += len as u64;
+        if self.acking {
+            if self.marks.len() >= MAX_MARKS {
+                self.marks.pop_front();
+            }
+            self.marks.push_back((self.queued, now));
+        }
+    }
+
+    fn ack(&mut self, bytes: u64, now: Instant) {
+        if bytes > self.queued {
+            return; // can't have received more than was sent
+        }
+        self.acking = true;
+        self.acked = self.acked.max(bytes);
+        let mut newest = None;
+        while let Some(&(end, at)) = self.marks.front() {
+            if end > self.acked {
+                break;
+            }
+            newest = Some(at);
+            self.marks.pop_front();
+        }
+        if let Some(at) = newest {
+            self.trips.push_back((now, now.duration_since(at)));
+        }
+        while self.trips.len() > 1 && self.trips.front().map_or(false, |(t, _)| now.duration_since(*t) > TRIP_WINDOW) {
+            self.trips.pop_front();
+        }
+    }
+
+    /// How much longer than the connection's own round trip the oldest undelivered message has waited.
+    fn lag(&self, now: Instant) -> Duration {
+        let Some(&(_, at)) = self.marks.front() else { return Duration::ZERO };
+        let base = self.trips.iter().map(|(_, d)| *d).min().unwrap_or(Duration::ZERO);
+        now.duration_since(at).saturating_sub(base)
+    }
 }
 
 #[derive(Default)]
@@ -574,6 +654,7 @@ impl Relay {
         let _ = conn.socket.set_read_timeout(None);
         let Conn { mut reader, mut writer, socket } = conn;
 
+        let flow = Arc::new(Mutex::new(Flow::default()));
         // One writer thread per client, so a slow client never stalls the room.
         let (queue, outgoing) = sync_channel::<Arc<Vec<u8>>>(CLIENT_QUEUE);
         let closer = socket.try_clone();
@@ -595,12 +676,14 @@ impl Relay {
             let r = rooms.entry(room.clone()).or_insert_with(|| Room::open(self.data_dir.as_deref(), &room));
             let backlog = r.log.clone();
             // Replay without holding the lock if the backlog is bigger than the queue.
-            r.members.push(Member { id, queue: queue.clone() });
+            r.members.push(Member { id, queue: queue.clone(), flow: flow.clone() });
             drop(rooms);
             for msg in backlog {
+                let len = msg.len();
                 if queue.send(msg).is_err() {
                     return;
                 }
+                flow.lock().unwrap().queued(len, Instant::now());
             }
             // From here the room holds the only sender, so removing this member closes its socket.
             drop(queue);
@@ -615,6 +698,10 @@ impl Relay {
                 }
                 Ok(Frame::Unlist) => {
                     self.listings.lock().unwrap().release(id);
+                    continue;
+                }
+                Ok(Frame::Received { bytes }) => {
+                    flow.lock().unwrap().ack(*bytes, Instant::now());
                     continue;
                 }
                 _ => {}
@@ -637,12 +724,22 @@ impl Relay {
                 }
                 r.log.push(msg.clone());
             }
+            let now = Instant::now();
             r.members.retain(|m| {
                 if m.id == id {
                     return true;
                 }
+                let mut flow = m.flow.lock().unwrap();
+                if !keep && flow.lag(now) > LIVE_LAG_LIMIT {
+                    // Behind: skip live audio until what's in flight has arrived.
+                    flow.dropped += 1;
+                    return true;
+                }
                 match m.queue.try_send(msg.clone()) {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        flow.queued(msg.len(), now);
+                        true
+                    }
                     // A lagging client loses live audio but stays connected.
                     Err(TrySendError::Full(_)) if !keep => true,
                     // If it can't keep up with ops, drop it; it will reconnect and replay.
@@ -762,6 +859,11 @@ pub struct Client {
     writer: Box<dyn Write + Send>,
     socket: TcpStream,
     pub incoming: Receiver<Frame>,
+    /// Bytes received from the relay, counted as they arrive; told to the relay every
+    /// `ACK_EVERY` so it can hold live audio back when it's piling up on the way here.
+    received: Arc<AtomicU64>,
+    acked: u64,
+    last_ack: Instant,
 }
 
 impl Client {
@@ -776,14 +878,18 @@ impl Client {
         conn.socket.set_read_timeout(None)?;
         let mut reader = conn.reader;
         let (tx, incoming) = channel();
+        let received = Arc::new(AtomicU64::new(0));
+        let counter = received.clone();
         thread::spawn(move || {
-            while let Ok(frame) = read_frame(&mut reader) {
+            while let Ok(raw) = read_raw(&mut reader) {
+                counter.fetch_add(raw.len() as u64 + 4, Ordering::Relaxed);
+                let Ok(frame) = bincode::deserialize(&raw) else { break };
                 if tx.send(frame).is_err() {
                     break;
                 }
             }
         });
-        Ok(Self { writer: conn.writer, socket: conn.socket, incoming })
+        Ok(Self { writer: conn.writer, socket: conn.socket, incoming, received, acked: 0, last_ack: Instant::now() })
     }
 
     /// Checks that a relay answers, and how long a round trip takes.
@@ -842,12 +948,24 @@ impl Client {
         self.writer.write_all(&encode(frame))
     }
 
+    /// Tells the relay how much has arrived, at most every `ACK_EVERY`.
+    pub fn ack(&mut self) -> io::Result<()> {
+        let got = self.received.load(Ordering::Relaxed);
+        if got > self.acked && self.last_ack.elapsed() >= ACK_EVERY {
+            self.writer.write_all(&encode(&Frame::Received { bytes: got }))?;
+            self.acked = got;
+            self.last_ack = Instant::now();
+        }
+        Ok(())
+    }
+
     /// Sends everything the peer has queued and feeds it everything that has arrived.
     /// Returns an error once the connection is gone.
     pub fn sync(&mut self, peer: &mut Peer) -> io::Result<()> {
         for frame in peer.outbox.drain(..) {
             self.writer.write_all(&encode(&frame))?;
         }
+        self.ack()?;
         loop {
             match self.incoming.try_recv() {
                 Ok(frame) => peer.handle(frame),
