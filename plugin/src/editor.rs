@@ -41,7 +41,16 @@ struct Ui {
     public_title: String,
     public_tags: String,
     browse_query: String,
+    /// When the search box last changed: it searches once typing pauses.
+    browse_typed: Option<Instant>,
+    /// Codes of results closed with their X; they stay hidden until the box is cleared.
+    browse_hidden: Vec<String>,
 }
+
+/// The search box searches once it holds this many characters; there is no list of everything.
+const MIN_SEARCH_CHARS: usize = 5;
+/// How long typing must pause before it searches.
+const SEARCH_PAUSE: Duration = Duration::from_millis(350);
 
 const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
 const AMBER: Color32 = Color32::from_rgb(230, 170, 60);
@@ -83,6 +92,8 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
         public_title: String::new(),
         public_tags: String::new(),
         browse_query: String::new(),
+        browse_typed: None,
+        browse_hidden: Vec::new(),
     };
     create_egui_editor_with_srgb(
         params.editor_state.clone(),
@@ -911,17 +922,33 @@ fn draw_browse(ui: &mut egui::Ui, st: &mut Ui, room: Option<&crate::shared::Room
     let in_session = room.is_some();
     let my_code = room.and_then(|r| r.code.clone());
     egui::CollapsingHeader::new("Find a public session").default_open(!in_session).show(ui, |ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut st.browse_query).hint_text("genre, tempo, DAW, name…").desired_width(300.0));
+        if r.changed() {
+            st.browse_typed = Some(Instant::now());
+        }
+        let query = st.browse_query.trim().to_string();
+        let typed = query.chars().count();
+        if typed < MIN_SEARCH_CHARS {
+            // Too short to search: nothing shows, and closed results come back next time.
+            st.browse_hidden.clear();
+            *st.shared.browse.lock() = crate::shared::BrowseView::default();
+            if typed > 0 {
+                let more = MIN_SEARCH_CHARS - typed;
+                ui.label(RichText::new(format!("Type {more} more character{} to search", if more == 1 { "" } else { "s" })).weak());
+            }
+            return;
+        }
         let view = st.shared.browse.lock().clone();
-        let mut go = false;
-        ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut st.browse_query).hint_text("genre, tempo, DAW, name… (empty: everything)").desired_width(260.0));
-            go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            go |= ui.add_enabled(!view.busy, egui::Button::new(if view.searched { "Search again" } else { "Search" })).clicked();
-        });
-        if go {
-            search_public(st);
+        if view.query != query && !view.busy {
+            let waited = st.browse_typed.map_or(SEARCH_PAUSE, |t| t.elapsed());
+            if waited >= SEARCH_PAUSE {
+                search_public(st, &query);
+            } else {
+                ui.ctx().request_repaint_after(SEARCH_PAUSE - waited);
+            }
         }
         if view.busy {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
             ui.label(RichText::new(format!("Searching {}… (a sleeping relay can take up to a minute to wake)", view.relay)).weak());
         } else if !view.error.is_empty() {
             ui.label(RichText::new(&view.error).color(RED));
@@ -929,8 +956,14 @@ fn draw_browse(ui: &mut egui::Ui, st: &mut Ui, room: Option<&crate::shared::Room
             ui.label(RichText::new("No public sessions match. Hosts can make a session public under Visibility in their Meeting.").weak());
         }
         for s in &view.results {
+            if st.browse_hidden.contains(&s.code) {
+                continue;
+            }
             ui.separator();
             ui.horizontal(|ui| {
+                if close_button(ui).on_hover_text("Hide this session").clicked() {
+                    st.browse_hidden.push(s.code.clone());
+                }
                 ui.label(RichText::new(&s.title).strong());
                 ui.label(RichText::new(format!("hosted by {} · {} {}", s.host_name, s.people, if s.people == 1 { "person" } else { "people" })).weak())
                     .on_hover_text(format!("Host ID {} · code {}", s.host, s.code));
@@ -965,7 +998,7 @@ fn draw_browse(ui: &mut egui::Ui, st: &mut Ui, room: Option<&crate::shared::Room
 
 /// Runs one search on its own thread: a sleeping relay can take a minute to answer,
 /// and neither the window nor the network thread may wait for it.
-fn search_public(st: &Ui) {
+fn search_public(st: &Ui, query: &str) {
     let relay = crate::settings::public_relay().unwrap_or_else(|| st.params.config.read().relay.trim().to_string());
     let shared = st.shared.clone();
     {
@@ -974,15 +1007,21 @@ fn search_public(st: &Ui) {
             return;
         }
         if relay.is_empty() {
+            b.query = query.to_string(); // don't try again until the search changes
             b.error = "No public relay is set (Development environment).".into();
             return;
         }
-        *b = crate::shared::BrowseView { relay: relay.clone(), busy: true, searched: true, ..Default::default() };
+        // Earlier results stay up until the new ones arrive.
+        let results = std::mem::take(&mut b.results);
+        *b = crate::shared::BrowseView { relay: relay.clone(), query: query.to_string(), busy: true, searched: true, results, ..Default::default() };
     }
-    let query = st.browse_query.trim().to_string();
+    let query = query.to_string();
     let _ = std::thread::Builder::new().name("farwire-browse".into()).spawn(move || {
         let result = farwire::net::Client::browse(&relay, &query);
         let mut b = shared.browse.lock();
+        if b.query != query {
+            return; // the box was cleared meanwhile
+        }
         b.busy = false;
         match result {
             Ok(list) => b.results = list,
@@ -1130,6 +1169,21 @@ fn draw_io_lights(ui: &mut egui::Ui, st: &mut Ui) {
         response.on_hover_text(if lit(i) { on } else { off });
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+}
+
+/// A small X that closes what it's next to. Drawn rather than typed, like the dots.
+fn close_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+    let color = if r.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+    if r.hovered() {
+        ui.painter().circle_filled(rect.center(), 7.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    let d = 3.5;
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.5_f32, color);
+    ui.painter().line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], stroke);
+    ui.painter().line_segment([c + egui::vec2(-d, d), c + egui::vec2(d, -d)], stroke);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn status_dot(ui: &mut egui::Ui, color: Color32) {

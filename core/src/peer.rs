@@ -43,6 +43,10 @@ pub enum Frame {
     /// Answered with `Sessions`.
     Browse { query: String },
     Sessions { sessions: Vec<room::PublicSession> },
+    /// On a room connection: how many bytes this client has received from the relay so
+    /// far, sent every 50 ms while frames arrive. The relay compares it with what it has
+    /// sent, and stops sending live audio to someone it's piling up for. Not relayed.
+    Received { bytes: u64 },
 }
 
 pub struct TakeAudio {

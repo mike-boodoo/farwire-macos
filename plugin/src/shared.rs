@@ -319,6 +319,8 @@ pub struct RoomView {
 pub struct BrowseView {
     /// The relay searched.
     pub relay: String,
+    /// What the running or last search looked for.
+    pub query: String,
     pub busy: bool,
     pub searched: bool,
     pub error: String,

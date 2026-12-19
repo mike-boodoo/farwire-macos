@@ -43,8 +43,13 @@
   .card .meta { color: var(--dim); font-size: 13px; white-space: nowrap; }
   .card .meta .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--green); margin-right: 5px; }
   .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
-  .tag { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--dim); cursor: pointer; }
-  .tag:hover { border-color: var(--amber); color: var(--amber); }
+  .tag { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--dim); }
+  .card .name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .close {
+    flex: none; width: 22px; height: 22px; padding: 0; border-radius: 50%; border: none; background: none;
+    color: var(--dim); font-size: 16px; line-height: 22px;
+  }
+  .close:hover { background: var(--line); color: var(--text); }
   .join { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
   .code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 15px; letter-spacing: 0.04em; margin-right: 4px; }
   .host { color: var(--dim); font-size: 13px; margin-top: 2px; }
@@ -62,13 +67,13 @@
 <body>
 <main>
   <h1><span>farwire</span> public sessions</h1>
-  <p class="lede">Sessions that are public right now on this relay. Find one, copy its join link, and paste it into <b>Join</b> in the farwire plugin. The host lets you in.</p>
+  <p class="lede">Sessions that are public right now on this relay. Type at least 5 characters to search, copy a session's join link, and paste it into <b>Join</b> in the farwire plugin. The host lets you in.</p>
 
   <div class="search">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
     <input id="q" type="search" placeholder="Search by title or tag: lofi, vocals, 90 bpm…" autocomplete="off" aria-label="Search sessions">
   </div>
-  <div id="status">Loading…</div>
+  <div id="status"></div>
   <div id="results"></div>
 
   <div class="how">
@@ -123,26 +128,31 @@ async function copy(text, what) {
   catch { prompt(`Copy the ${what.toLowerCase()}:`, text); }
 }
 
-function render(list, q) {
+let last = { list: [], q: "" };
+function render(all, q) {
+  last = { list: all, q };
   const box = $("results");
   box.replaceChildren();
+  const list = all.filter((s) => !hidden.has(s.code));
   $("status").textContent = list.length
     ? `${list.length} public session${list.length === 1 ? "" : "s"}${q ? ` matching “${q}”` : ""}`
     : "";
   if (!list.length) {
-    box.append(el("div", { class: "empty" }, q ? `No public sessions match “${q}”.` : "No sessions are public right now. Hosts can make theirs public under Visibility in their Meeting."));
+    if (!all.length) box.append(el("div", { class: "empty" }, `No public sessions match “${q}”.`));
     return;
   }
   for (const s of list) {
     const tags = el("div", { class: "tags" });
-    for (const t of s.tags) tags.append(el("span", { class: "tag", title: "Search this tag", onclick: () => { $("q").value = t; refresh(); } }, t));
+    for (const t of s.tags) tags.append(el("span", { class: "tag" }, t));
     const join = el("div", { class: "join" },
       el("span", { class: "code" }, s.code),
       el("button", { class: "primary", onclick: () => copy(joinLink(s.code), "Join link") }, "Copy join link"),
       el("button", { onclick: () => copy(s.code, "Code") }, "Copy code"));
     box.append(el("div", { class: "card" },
       el("div", { class: "top" },
-        el("div", { class: "title" }, s.title),
+        el("div", { class: "name" },
+          el("button", { class: "close", title: "Hide this session", "aria-label": "Hide this session", onclick: () => { hidden.add(s.code); render(last.list, last.q); } }, "×"),
+          el("div", { class: "title" }, s.title)),
         el("div", { class: "meta" }, el("span", { class: "dot" }), `${s.people} ${s.people === 1 ? "person" : "people"} · ${ago(s.listed_secs)}`)),
       s.host_name ? el("div", { class: "host" }, `Hosted by ${s.host_name}`) : "",
       s.tags.length ? tags : "",
@@ -150,10 +160,22 @@ function render(list, q) {
   }
 }
 
+// Searching starts at 5 characters: there is no list of everything.
+const MIN_CHARS = 5;
+// Sessions closed with their X, hidden until the search box is cleared.
+const hidden = new Set();
+
 let seq = 0;
 async function refresh() {
   const q = $("q").value.trim();
   const mySeq = ++seq;
+  if ([...q].length < MIN_CHARS) {
+    hidden.clear();
+    $("results").replaceChildren();
+    const more = MIN_CHARS - [...q].length;
+    $("status").textContent = q ? `Type ${more} more character${more === 1 ? "" : "s"} to search` : "";
+    return;
+  }
   const slow = setTimeout(() => { if (mySeq === seq) $("status").textContent = "Waking the relay up (this can take up to a minute)…"; }, 2500);
   try {
     const r = await fetch(`/sessions?q=${encodeURIComponent(q)}`);
@@ -167,10 +189,9 @@ async function refresh() {
 }
 
 let typing;
-$("q").addEventListener("input", () => { clearTimeout(typing); typing = setTimeout(refresh, 200); });
+$("q").addEventListener("input", () => { clearTimeout(typing); typing = setTimeout(refresh, 350); });
 
-refresh();
-setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+setInterval(() => { if (!document.hidden && [...$("q").value.trim()].length >= MIN_CHARS) refresh(); }, 15000);
 </script>
 </body>
 </html>
