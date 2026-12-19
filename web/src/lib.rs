@@ -172,9 +172,16 @@ pub fn parse_reply(bytes: &[u8]) -> String {
     let v = match frames.into_iter().next() {
         Some(Frame::Resolved { room }) => json!({"resolved": room.map(|r| room::room_hex(&r))}),
         Some(Frame::Registered { ok }) => json!({"registered": ok}),
+        Some(Frame::Sessions { sessions }) => json!({"sessions": sessions.iter().map(|s| serde_json::from_str::<Value>(&s.to_json()).unwrap_or(Value::Null)).collect::<Vec<_>>()}),
         _ => json!({}),
     };
     v.to_string()
+}
+
+/// One-shot request for the relay's public sessions matching `query`.
+#[wasm_bindgen(js_name = browseFrame)]
+pub fn browse_frame(query: &str) -> Vec<u8> {
+    encode(&Frame::Browse { query: query.to_string() })
 }
 
 #[wasm_bindgen(js_name = newCode)]
@@ -206,6 +213,8 @@ pub fn actor_of(secret: &[u8]) -> Result<String, JsError> {
 #[wasm_bindgen]
 pub struct WebSession {
     peer: Peer,
+    /// The identity's secret, to sign a public listing.
+    secret: [u8; 32],
     relay: String,
     room_hex: String,
     /// The invite link, for the host and anyone who joined with it.
@@ -226,18 +235,20 @@ impl WebSession {
             None => None,
         };
         let link = secret.map(|secret| room::Invite { relay: relay.to_string(), room: room_id, secret }.to_link());
-        Ok(WebSession { peer: Peer::open_room(id, room_id, secret), relay: relay.into(), room_hex: room_hex.into(), link, inbox: Vec::new() })
+        let me = id.secret();
+        Ok(WebSession { peer: Peer::open_room(id, room_id, secret), secret: me, relay: relay.into(), room_hex: room_hex.into(), link, inbox: Vec::new() })
     }
 
     /// Starts a new room hosted by this browser.
     #[wasm_bindgen(js_name = host)]
     pub fn host(identity: &[u8], relay: &str, name: &str) -> Result<WebSession, JsError> {
         let id = identity_from(identity)?;
+        let me = id.secret();
         let name = if name.trim().is_empty() { "farwire session" } else { name.trim() };
         let (peer, mut invite) = Peer::create_room(id, name);
         invite.relay = relay.to_string();
         let room_hex = room::room_hex(&invite.room);
-        Ok(WebSession { peer, relay: relay.into(), room_hex, link: Some(invite.to_link()), inbox: Vec::new() })
+        Ok(WebSession { peer, secret: me, relay: relay.into(), room_hex, link: Some(invite.to_link()), inbox: Vec::new() })
     }
 
     #[wasm_bindgen(getter)]
@@ -460,6 +471,29 @@ impl WebSession {
         self.peer.set_print_gain(ch, db).map(|_| ()).map_err(err)
     }
 
+    /// Host: the frame that makes this session public (listed on the relay with its code,
+    /// a title and comma-separated tags) for as long as this connection lasts. Send it on
+    /// the session's WebSocket, and again when something changes. `null` if not the host
+    /// or the session hasn't loaded.
+    #[wasm_bindgen(js_name = listingFrame)]
+    pub fn listing_frame(&self, code: &str, title: &str, tags: &str, host_name: &str) -> Option<Vec<u8>> {
+        if !self.peer.is_host() {
+            return None;
+        }
+        let s = &self.peer.session;
+        let genesis = s.genesis.as_ref()?;
+        let people = s.room.as_ref().map_or(1, |r| r.members.keys().filter(|a| !s.is_removed(a)).count() as u32);
+        let title = if title.trim().is_empty() { s.room.as_ref().map_or("farwire session", |r| r.name.as_str()) } else { title };
+        let l = room::sign_listing(&Identity::from_secret(&self.secret), genesis, code, title, &room::parse_tags(tags), host_name, people);
+        Some(encode(&Frame::Listing(l)))
+    }
+
+    /// Takes this connection's public listing down (the session is private again).
+    #[wasm_bindgen(js_name = unlistFrame)]
+    pub fn unlist_frame(&self) -> Vec<u8> {
+        encode(&Frame::Unlist)
+    }
+
     /// Host: let in someone who knocked.
     pub fn admit(&mut self, actor: &str) -> Result<(), JsError> {
         let a: Actor = unhex32(actor).ok_or_else(|| err("bad person id"))?;
@@ -555,6 +589,24 @@ mod tests {
         guest.receive(&host.tick("Host"));
         let st: Value = serde_json::from_str(&guest.state()).unwrap();
         assert_eq!(st["status"], "member");
+    }
+
+    #[test]
+    fn only_the_host_makes_a_listing() {
+        let mut host = WebSession::host(&new_identity(), PUBLIC_RELAY, "jam").ok().unwrap();
+        let guest = WebSession::join(&new_identity(), PUBLIC_RELAY, &host.room_id(), None).ok().unwrap();
+        host.on_connected();
+        let bytes = host.listing_frame("123-456-7890", "", "rock, 120 BPM", "Ana").unwrap();
+        let mut buf = bytes.clone();
+        match split_frames(&mut buf).unwrap().pop() {
+            Some(Frame::Listing(l)) => {
+                assert_eq!((l.title.as_str(), l.tags.len(), l.people), ("jam", 2, 1));
+                let room = unhex32(&host.room_id()).unwrap();
+                assert!(room::verify_listing(&room, &l).is_ok());
+            }
+            other => panic!("not a listing: {other:?}"),
+        }
+        assert!(guest.listing_frame("123-456-7890", "x", "", "Mallory").is_none());
     }
 
     #[test]
